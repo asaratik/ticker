@@ -1022,15 +1022,19 @@ class Tools:
                                 params).fetchone()
         now = self.now()
         rows = []
-        for sid, k, label, source, device, start_ts, end_ts, n in conn.execute(
-                "SELECT s.id, s.kind, s.label, src.display_name, d.name, "
+        recorder_keys = {}
+        for sid, k, label, source, device, key, start_ts, end_ts, n in conn.execute(
+                "SELECT s.id, s.kind, s.label, src.display_name, COALESCE(a.physical_name,d.name,d.model), "
+                "       s.source_id || ':' || COALESCE(d.id,0), "
                 "       s.start_ts, s.end_ts, "
                 "       (SELECT COUNT(*) FROM observations o "
                 "        WHERE o.session_id = s.id) "
                 "FROM sessions s JOIN sources src ON src.id = s.source_id "
-                "LEFT JOIN devices d ON d.id = s.device_id "
+                "LEFT JOIN devices d ON d.id = s.device_id AND d.source_id = s.source_id "
+                "LEFT JOIN recorder_aliases a ON a.device_id = d.id "
                 "WHERE " + clause + " ORDER BY s.start_ts DESC LIMIT ?",
                 params + [limit]):
+            recorder_keys[str(sid)] = key
             start = parse_iso(start_ts)
             end = parse_iso(end_ts) if end_ts else now
             rows.append([sid, k, label, source, device, self._local(start),
@@ -1038,7 +1042,7 @@ class Tools:
                          _num((end - start).total_seconds() / 60.0), n])
         out: Dict[str, Any] = {
             "from": self._local(since), "to": self._local(until),
-            "total": total,
+            "total": total, "recorder_keys": recorder_keys,
             "columns": ["id", "kind", "label", "source", "device", "start",
                         "end", "duration_min", "readings"],
             "rows": rows,
@@ -1061,11 +1065,12 @@ class Tools:
         max_points = _int(args, "max_points", self.default_trace_points, 10, 1000)
         row = conn.execute(
             "SELECT s.source_id, s.kind, s.label, s.start_ts, s.end_ts, "
-            "       src.display_name, d.name, d.model, "
+            "       src.display_name, COALESCE(a.physical_name,d.name), d.model, "
             "       (SELECT COUNT(*) FROM observations o "
             "        WHERE o.session_id = s.id) "
             "FROM sessions s JOIN sources src ON src.id = s.source_id "
-            "LEFT JOIN devices d ON d.id = s.device_id WHERE s.id = ?",
+            "LEFT JOIN devices d ON d.id = s.device_id AND d.source_id = s.source_id "
+            "LEFT JOIN recorder_aliases a ON a.device_id = d.id WHERE s.id = ?",
             (session_id,)).fetchone()
         if row is None:
             raise ToolError("no session {}; list_sessions shows the "

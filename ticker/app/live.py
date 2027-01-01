@@ -101,6 +101,7 @@ class LiveMonitor:
         self._error: Optional[str] = None
         self._device_name: Optional[str] = None
         self._device_address: Optional[str] = None
+        self._pending_device = None
         self._bpm: Optional[int] = None
         self._points: Deque[Tuple[float, int]] = deque()
         self._session: Optional[Dict[str, Any]] = None
@@ -238,6 +239,7 @@ class LiveMonitor:
             self._status = "off" if kind == "off" else "starting"
             self._message = self._error = None
             self._device_name = self._device_address = None
+            self._pending_device = None
             self._bpm = None
             self._points.clear()
         if kind == "off":
@@ -301,6 +303,10 @@ class LiveMonitor:
                 self._logger.end_session()
             with self._lock:
                 self._session = None
+            # The incoming source may only announce a connection once.
+            # After saving, follow it without replaying rejected readings.
+            if self._pending_device is not None:
+                self._handle(self._pending_device)
         return self.snapshot()
 
     def _teardown(self) -> None:
@@ -327,8 +333,10 @@ class LiveMonitor:
         if kind == "status":
             status = message.get("status") or self._status
             with self._lock:
+                self._pending_device = None
                 if (status == "connected" and self._session is not None
                         and self._session["address"] != message.get("device_address")):
+                    self._pending_device = message
                     self._status = "different_device"
                     self._error = "Recorder changed. Reconnect the original or stop and save."
                     self._bpm = None
@@ -336,6 +344,9 @@ class LiveMonitor:
                 self._status = status
                 self._message = message.get("message")
                 if status == "connected":
+                    if self._device_address != message.get("device_address"):
+                        self._points.clear()
+                        self._bpm = None
                     self._device_name = message.get("device_name")
                     self._device_address = message.get("device_address")
                     self._error = None

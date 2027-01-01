@@ -122,6 +122,7 @@ def test_two_devices_on_one_source_are_segregated(demo):
     watch_sid, watch_did = map(int, watch.split(":"))
     with closing(sqlite3.connect(demo.db.path)) as conn:
         conn.execute("UPDATE devices SET source_id=? WHERE id=?", (sid, watch_did))
+        conn.execute("UPDATE devices SET name='Same name' WHERE source_id=?", (sid,))
         conn.execute("UPDATE sessions SET source_id=?,external_id='watch' WHERE device_id=?",
                      (sid, watch_did))
         conn.execute("UPDATE observations SET source_id=?,external_id='watch' WHERE source_id=?",
@@ -129,6 +130,14 @@ def test_two_devices_on_one_source_are_segregated(demo):
         conn.commit()
     assert call(demo, "device", primary=f"{sid}:{did}")["n"] == 290
     assert call(demo, "device", primary=f"{sid}:{watch_did}")["n"] == 300
+    devices = [item for item in call(demo, "devices")["devices"] if item["source_id"] == sid]
+    assert len({item["name"] for item in devices}) == 2
+    history = demo.tools.call("list_sessions", dict(start=iso_utc(START),
+                              end=iso_utc(START+timedelta(minutes=5))))
+    keys_by_session = history["recorder_keys"]
+    rows = [row for row in history["rows"] if row[4] == "Same name"]
+    assert {keys_by_session[str(r[0])] for r in rows} == {strap, f"{sid}:{watch_did}"}
+    assert candidates(rows, rows[0][0], keys_by_session) == [rows[1]]
     with pytest.raises(ToolError, match="Unknown recorder"):
         call(demo, "device", primary=watch)
 

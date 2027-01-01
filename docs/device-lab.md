@@ -49,6 +49,14 @@ Comparison rejects two routes with the same explicit alias. A watch can relay
 an external sensor. Neither matching values nor the recorder identity proves
 which sensor measured the signal. Unknown recorders remain source-specific.
 
+For Watch / HTTP, set a distinct **Recorder ID** on every Ticker Bridge
+watch. Custom clients can send the optional `device_id` in either a GET
+query or a JSON POST to `/hr`. Without this field Ticker uses the sender IP,
+so watches behind one phone or gateway can be indistinguishable. A name like
+“Garmin watch” is only a display label. Recorder IDs are caller-supplied
+and cannot verify hardware identity. A live recording accepts readings from
+one recorder at a time. Stop and save before switching to the other watch.
+
 History suggests completed workouts and manual sessions from distinct routes
 when both endpoints differ by at most 30 seconds and the sessions overlap.
 Grouping requires explicit selection. Ungrouping leaves original data intact.
@@ -110,8 +118,10 @@ Ordinary source queries retain their existing scope. Example arguments follow.
 - A single-device sleep stage query returns labeled segments with start and
   end times. The truncated flag indicates more segments than the requested
   limit. Stage codes are never averaged.
-- list_sessions returns the raw total and, when groups exist, activity_total
-  and activity_ids. get_session returns linked recording IDs and events for
+- list_sessions returns the raw total and maps recording IDs to recorder keys
+  in recorder_keys. Devices with the same display name can still be selected
+  separately. When groups exist it also returns activity_total and activity_ids.
+  get_session returns linked recording IDs and events for
   attached recordings. Legacy untagged sessions can use a source window.
 - Schema 5 adds recorder provenance, aliases, preferences, groups and events.
   Existing databases get the standard versioned backup before upgrade. A v4

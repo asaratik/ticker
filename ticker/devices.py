@@ -18,15 +18,25 @@ JOIN = """
 """
 
 
+def distinct_labels(names):
+    """Disambiguate matching labels with local keys, never network addresses."""
+    counts = Counter(names.values())
+    return {key: name if counts[name] == 1 else f"{name} · #{key}"
+            for key, name in names.items()}
+
+
 def streams(conn, metric):
     aliases = dict(conn.execute("SELECT device_id,physical_name FROM recorder_aliases"))
     rows = conn.execute("""
         SELECT s.id, s.display_name, d.id, d.name, MAX(o.ts)
         """ + JOIN + " WHERE m.name=? GROUP BY s.id,d.id ORDER BY s.id,d.id", (metric,))
-    return [{"key": f"{sid}:{did or 0}", "name": f"{aliases.get(did) or name or 'Unknown recorder'} · {source}",
-             "alias": aliases.get(did),
-             "source_id": sid, "device_id": did, "last": last}
-            for sid, source, did, name, last in rows]
+    items = [{"key": f"{sid}:{did or 0}", "name": f"{aliases.get(did) or name or 'Unknown recorder'} · {source}",
+              "alias": aliases.get(did), "source_id": sid, "device_id": did, "last": last}
+             for sid, source, did, name, last in rows]
+    labels = distinct_labels({item["key"]: item["name"] for item in items})
+    for item in items:
+        item["name"] = labels[item["key"]]
+    return items
 
 
 def _key(value):
@@ -237,7 +247,7 @@ def view(conn, metric, start, end, zone, mode, primary, secondary, limit,
         """ + JOIN + " WHERE m.name=? AND o.ts>=? AND o.ts<? AND (" + where + ")" +
         clause + " ORDER BY o.ts,o.id", (metric, iso_utc(start), iso_utc(end), *params))
     counts = dict.fromkeys(keys, 0)
-    result = dict(mode=mode, context=context, metric=metric, unit=unit, streams=names,
+    result = dict(mode=mode, context=context, metric=metric, unit=unit, streams=distinct_labels(names),
                   columns=["time", "value", "stream"], counts=counts, shared_recorder=shared,
                   start=iso_utc(start), end=iso_utc(end))
     if kind == "categorical":
@@ -276,13 +286,16 @@ def view(conn, metric, start, end, zone, mode, primary, secondary, limit,
     return result
 
 
-def candidates(rows, selected):
+def candidates(rows, selected, recorder_keys=None):
     """Suggest only closed exercise recordings on distinct routes. Never auto-merge."""
     target = next((row for row in rows if row[0] == selected), None)
     if not target or target[1] not in ("manual", "workout") or not target[6]:
         return []
+    def route(row):
+        return (recorder_keys or {}).get(str(row[0]), row[3:5])
+
     return [row for row in rows
-            if row[1] in ("manual", "workout") and row[6] and row[3:5] != target[3:5]
+            if row[1] in ("manual", "workout") and row[6] and route(row) != route(target)
             and abs((parse_iso(row[5]) - parse_iso(target[5])).total_seconds()) <= 30
             and abs((parse_iso(row[6]) - parse_iso(target[6])).total_seconds()) <= 30
             and parse_iso(row[5]) < parse_iso(target[6])

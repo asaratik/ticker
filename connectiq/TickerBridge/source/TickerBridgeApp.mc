@@ -92,6 +92,10 @@ class TickerBridgeApp extends Application.AppBase {
             "hr" => heartRate,
             "device" => _setting("deviceName", "Garmin watch")
         };
+        var deviceId = _setting("deviceId", "");
+        if (!deviceId.equals("")) {
+            params.put("device_id", deviceId);
+        }
         var token = _setting("token", "");
         if (!token.equals("")) {
             params.put("token", token);

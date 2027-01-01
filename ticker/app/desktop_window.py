@@ -17,7 +17,7 @@ from PySide6.QtGui import QDesktopServices
 from ticker.app.desktop_chart import Chart
 from ticker.app.desktop_data import chart_points, display_value, metric_label
 from ticker.model import parse_iso
-from ticker.devices import candidates
+from ticker.devices import candidates, distinct_labels
 
 ICON_PATH = Path(__file__).parent / "static" / "ticker.png"
 
@@ -80,6 +80,7 @@ class Window(QMainWindow):
         self._source_signature = None
         self._preferences = {}
         self._recordings = []
+        self._recorder_keys = {}
         self._groups = []
         self._loaded_metric = None
         self._ask_id = None
@@ -292,7 +293,9 @@ class Window(QMainWindow):
             self.notice.setText("Could not save chart")
 
     def live_page(self, body):
-        self.title(body, "Live recording", "Pair a sensor and record without leaving Ticker.")
+        self.title(body, "Live recording",
+                   "Start a practice recording, try Pause or Lap, then stop to see it in History."
+                   if self.demo else "Pair a sensor and record without leaving Ticker.")
         self.live_status = label("No sensor connected")
         body.addWidget(self.live_status)
         source_row = QHBoxLayout()
@@ -746,7 +749,7 @@ class Window(QMainWindow):
 
     def update_group(self):
         group = self.active_group()
-        matches = candidates(self._recordings, self._selected_session)
+        matches = candidates(self._recordings, self._selected_session, self._recorder_keys)
         self.group_action.setVisible(bool(matches or group))
         self.group_action.setText("Ungroup recordings" if group else "Review overlapping recordings…")
         self.group_note.setText("One activity · recordings " + ", ".join(map(str, group))
@@ -758,7 +761,7 @@ class Window(QMainWindow):
             self.submit("device_change", action="ungroup", leader=group[0])
         else:
             current = self._selected_session
-            matches = candidates(self._recordings, current)
+            matches = candidates(self._recordings, current, self._recorder_keys)
             dialog = QDialog(self)
             dialog.setWindowTitle("Group as one activity")
             layout = QVBoxLayout(dialog)
@@ -782,7 +785,13 @@ class Window(QMainWindow):
             self.submit("device_change", action="group", members=[current, *selected])
 
     def render_sessions(self, payload):
-        rows = payload.get("rows", [])
+        rows = [list(row) for row in payload.get("rows", [])]
+        self._recorder_keys = payload.get("recorder_keys", {})
+        if self._recorder_keys:
+            labels = distinct_labels({self._recorder_keys[str(row[0])]: row[4] or row[3]
+                                      for row in rows})
+            for row in rows:
+                row[4] = labels[self._recorder_keys[str(row[0])]]
         self._recordings = rows
         current = self._selected_session
         if current not in {entry[0] for entry in rows}:
