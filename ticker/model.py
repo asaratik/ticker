@@ -78,6 +78,8 @@ class Observation:
     external_id: str = ""
     session_key: Optional[str] = None  # connector-local session grouping key
 
+    recorder_id: Optional[int] = None
+
     def __post_init__(self):
         if self.ts.tzinfo is None:
             raise ValueError("Observation.ts must be timezone-aware")

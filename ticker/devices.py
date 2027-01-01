@@ -1,26 +1,29 @@
 """Read-only, explicit device views. Session device denotes the recorder only."""
 
 from collections import Counter, defaultdict
-from statistics import fmean
+from itertools import groupby
+from math import sqrt
 
 from ticker.model import iso_utc, parse_iso
 
-LIMIT = 200_000
+STEP_LIMIT = 100_000
 HR = "heart_rate_bpm"
 JOIN = """
  FROM observations o
  JOIN metrics m ON m.id=o.metric_id
  JOIN sources s ON s.id=o.source_id
  LEFT JOIN sessions r ON r.id=o.session_id AND r.source_id=s.id
- LEFT JOIN devices d ON d.id=r.device_id AND d.source_id=s.id
+ LEFT JOIN devices d ON d.id=COALESCE(o.recorder_id,r.device_id) AND d.source_id=s.id
 """
 
 
 def streams(conn, metric):
+    aliases = dict(conn.execute("SELECT device_id,physical_name FROM recorder_aliases"))
     rows = conn.execute("""
         SELECT s.id, s.display_name, d.id, d.name, MAX(o.ts)
         """ + JOIN + " WHERE m.name=? GROUP BY s.id,d.id ORDER BY s.id,d.id", (metric,))
-    return [{"key": f"{sid}:{did or 0}", "name": f"{name or 'Unknown recorder'} · {source}",
+    return [{"key": f"{sid}:{did or 0}", "name": f"{aliases.get(did) or name or 'Unknown recorder'} · {source}",
+             "alias": aliases.get(did),
              "source_id": sid, "device_id": did, "last": last}
             for sid, source, did, name, last in rows]
 
@@ -34,90 +37,228 @@ def _key(value):
     return tuple(map(int, parts))
 
 
-def _sample(rows, limit):
-    if len(rows) <= limit:
-        return rows
-    return [rows[i * (len(rows) - 1) // (limit - 1)] for i in range(limit)]
+class Trace:
+    """Keep the endpoints and a bounded plot while counting every observation."""
+    def __init__(self, limit):
+        self.limit = limit
+        self.points = []
+        self.counts = Counter()
+        self.stride = 1
+        self.n = 0
+        self.total = 0
+        self.low = self.high = self.last = None
+
+    def add(self, row):
+        self.last = row
+        value = row[1]
+        self.total += value
+        self.low = min(self.low, value) if self.n else value
+        self.high = max(self.high, value) if self.n else value
+        if self.n % self.stride == 0:
+            self.points.append(row)
+        if len(self.points) > self.limit * 2:
+            self.stride *= 2
+            self.points = self.points[::2]
+        self.counts[row[2]] += 1
+        self.n += 1
+
+    def rows(self):
+        points = self.points
+        if points and points[-1] is not self.last:
+            points = points + [self.last]
+        if len(points) <= self.limit:
+            return points
+        return [points[i * (len(points)-1) // (self.limit-1)] for i in range(self.limit)]
 
 
-def view(conn, metric, start, end, zone, mode, primary, secondary, limit):
-    """Select before thinning. Never infer that different recorders are independent."""
-    if mode not in ("device", "unified", "compare"):
-        raise ValueError("Choose device, unified or compare")
-    keys = [primary] if mode == "device" else [primary, secondary]
-    if len(keys) == 2 and (primary == secondary or metric not in (HR, "steps")):
-        raise ValueError("Choose distinct streams for heart rate or steps")
-    data = []
-    names = {}
-    unit = ""
+class Agreement:
+    """Online paired moments. Positive lag means the secondary is later."""
+    def __init__(self):
+        self.n = self.diff = self.x = self.y = self.xx = self.xy = self.yy = 0
+
+    def add(self, x, y):
+        self.n += 1
+        self.diff += abs(x-y)
+        self.x += x
+        self.y += y
+        self.xx += x*x
+        self.yy += y*y
+        self.xy += x*y
+
+    def correlation(self):
+        a, b = self.n*self.xx-self.x**2, self.n*self.yy-self.y**2
+        if self.n >= 3 and a > 0 and b > 0:
+            return round((self.n*self.xy-self.x*self.y) / sqrt(a*b), 5)
+
+
+def _step_days(rows, zone, end, counts, result):
+    days = defaultdict(lambda: defaultdict(list))
+    last_end = {}
+    result["excluded_boundary_intervals"] = 0
+    for i, (ts, value, stop, key) in enumerate(rows):
+        if i >= STEP_LIMIT:
+            raise ValueError("Too many step intervals. Choose a shorter range.")
+        counts[key] += 1
+        start = parse_iso(ts)
+        finish = parse_iso(stop) if stop else None
+        if finish and finish <= start:
+            raise ValueError("Invalid step interval. Inspect one device.")
+        if key in last_end and start < last_end[key]:
+            raise ValueError("Overlapping step intervals. Inspect one device.")
+        if finish:
+            last_end[key] = finish
+        if finish and finish > end:
+            result["excluded_boundary_intervals"] += 1
+            continue
+        days[start.astimezone(zone).date()][key].append((start, finish, value))
+    for day in days.values():
+        for intervals in day.values():
+            if len(intervals) > 1 and any(not r[1] for r in intervals):
+                raise ValueError("Ambiguous step intervals. Inspect one device.")
+    return days
+
+
+def _steps(rows, zone, end, keys, counts, result, trace, other, agreement):
+    days = _step_days(rows, zone, end, counts, result)
+    if result["mode"] == "compare":
+        for day in days.values():
+            pair = []
+            for key, dest in zip(keys, (trace, other)):
+                if key in day:
+                    total = sum(v for _, _, v in day[key])
+                    dest.add([iso_utc(day[key][0][0]), total, key])
+                    pair.append(total)
+            if len(pair) == 2:
+                agreement.add(*pair)
+        return
+    # Process a full priority tier before admitting any fallback. Never
+    # prorate an interval that only partly overlaps a more trusted recorder.
+    from datetime import datetime, time, timedelta
+    taken = []
+    discarded = 0
+    for key in keys:
+        accepted = []
+        index = 0
+        for day, group in days.items():
+            for start, finish, value in group.get(key, []):
+                left = start if finish else datetime.combine(day, time.min, zone)
+                right = finish or datetime.combine(day + timedelta(days=1), time.min, zone)
+                while index < len(taken) and taken[index][1] <= left:
+                    index += 1
+                if index < len(taken) and taken[index][0] < right:
+                    discarded += 1
+                    continue
+                accepted.append((left, right, [iso_utc(start), value, key]))
+        taken = sorted(taken + accepted, key=lambda r: r[0])
+    for _, _, row in taken:
+        trace.add(row)
+    result.update(total=trace.total, excluded_overlaps=discarded,
+                  alignment="whole non-overlapping intervals")
+
+
+def _heart(rows, keys, counts, trace, other, result, agreement):
+    compare = result["mode"] == "compare"
+    history = {}
+    lags = {i: Agreement() for i in range(-5, 6) if i} if compare else {}
+    for stamp, group in groupby(rows, key=lambda r: r[0][:19]):
+        values = {}
+        for ts, value, _, key in group:
+            counts[key] += 1
+            values[key] = [ts, value, key]
+        if not compare:
+            trace.add(next(values[k] for k in keys if k in values))
+            continue
+        first, second = keys
+        if first in values:
+            trace.add(values[first])
+        if second in values:
+            other.add(values[second])
+        if len(values) == 2:
+            agreement.add(values[first][1], values[second][1])
+        t = int(parse_iso(stamp + "Z").timestamp())
+        for lag, stats in lags.items():
+            before = history.get(t - abs(lag), {})
+            a, b = (before, values) if lag > 0 else (values, before)
+            if first in a and second in b:
+                stats.add(a[first][1], b[second][1])
+        history[t] = values
+        if len(history) > 6:
+            del history[next(iter(history))]
+    if compare:
+        scores = [(s.correlation(), -abs(lag), lag) for lag, s in {0: agreement, **lags}.items()
+                  if s.n >= max(30, agreement.n * .8) and s.correlation() is not None]
+        best = max(scores, default=None)
+        result["estimated_lag_s"] = best[2] if best and best[0] >= .7 else None
+
+
+def view(conn, metric, start, end, zone, mode, primary, secondary, limit,
+         fallbacks=None, context="all"):
+    """Consolidate a consistent SQLite statement before reducing the plot."""
+    if mode not in ("device", "unified", "compare") or context not in ("all", "daily", "workout"):
+        raise ValueError("Unknown device view or context")
+    if fallbacks is None:
+        fallbacks = []
+    if not isinstance(fallbacks, list) or len(fallbacks) > 6 or (fallbacks and mode != "unified"):
+        raise ValueError("Unified supports up to six additional fallback keys")
+    keys = [primary] if mode == "device" else [primary, secondary, *fallbacks]
+    if mode == "device" and secondary is not None:
+        raise ValueError("Device view takes only a primary recorder")
+    if mode != "device" and metric not in (HR, "steps"):
+        raise ValueError("Choose heart rate or steps")
+    names, aliases, params = {}, {}, []
     for key in keys:
         sid, did = _key(key)
-        if key != f"{sid}:{did}":
-            raise ValueError("Invalid stream identifier")
-        rows = conn.execute("""
-            SELECT o.ts,o.value,o.end_ts,s.display_name,d.name,m.unit
-            """ + JOIN + """
-            WHERE m.name=? AND o.source_id=? AND COALESCE(d.id,0)=?
-              AND o.ts>=? AND o.ts<? ORDER BY o.ts,o.id LIMIT ?
-            """, (metric, sid, did, iso_utc(start), iso_utc(end), LIMIT + 1)).fetchall()
-        if len(rows) > LIMIT:
-            raise ValueError("Too many device samples. Select a shorter range.")
-        if not rows:
-            known = conn.execute(
-                "SELECT 1 FROM sources s LEFT JOIN devices d ON d.source_id=s.id "
-                "WHERE s.id=? AND (?=0 OR d.id=?) LIMIT 1", (sid, did, did)).fetchone()
-            if not known:
-                raise ValueError("Unknown recorder. List devices again.")
-        else:
-            _, _, _, source, device, unit = rows[0]
-            names[key] = f"{device or 'Unknown recorder'} · {source}"
-        data.append(rows)
-    result = dict(mode=mode, metric=metric, unit=unit, streams=names,
-                  columns=["time", "value", "stream"], counts=dict(zip(keys, map(len, data))))
+        if key != f"{sid}:{did}" or key in names:
+            raise ValueError("Choose distinct recorder keys")
+        row = conn.execute("""
+            SELECT s.display_name,d.name,a.physical_name FROM sources s
+            LEFT JOIN devices d ON d.source_id=s.id AND d.id=?
+            LEFT JOIN recorder_aliases a ON a.device_id=d.id
+            WHERE s.id=? AND (?=0 OR d.id IS NOT NULL)
+        """, (did, sid, did)).fetchone()
+        if not row:
+            raise ValueError("Unknown recorder. List devices again.")
+        source, device, alias = row
+        if alias:
+            aliases[key] = alias.casefold()
+        names[key] = f"{alias or device or 'Unknown recorder'} · {source}"
+        params.extend((sid, did))
+    shared = len(set(aliases.values())) != len(aliases)
+    if mode == "compare" and shared:
+        raise ValueError("Same physical recorder on both routes. Choose another device.")
+    where = " OR ".join("(o.source_id=? AND COALESCE(d.id,0)=?)" for _ in keys)
+    clause = {"all": "", "workout": " AND r.kind IN ('manual','workout')",
+              "daily": " AND COALESCE(r.kind,'') NOT IN ('manual','workout')"}[context]
+    unit = conn.execute("SELECT unit FROM metrics WHERE name=?", (metric,)).fetchone()[0]
+    rows = conn.execute("""
+        SELECT o.ts,o.value,o.end_ts,o.source_id || ':' || COALESCE(d.id,0)
+        """ + JOIN + " WHERE m.name=? AND o.ts>=? AND o.ts<? AND (" + where + ")" +
+        clause + " ORDER BY o.ts,o.id", (metric, iso_utc(start), iso_utc(end), *params))
+    counts = dict.fromkeys(keys, 0)
+    result = dict(mode=mode, context=context, metric=metric, unit=unit, streams=names,
+                  columns=["time", "value", "stream"], counts=counts, shared_recorder=shared,
+                  start=iso_utc(start), end=iso_utc(end))
+    trace, other, agreement = Trace(limit), Trace(limit), Agreement()
     if mode == "device":
-        selected = [[r[0], r[1], primary] for r in data[0]]
+        for ts, value, _, key in rows:
+            counts[key] += 1
+            trace.add([ts, value, key])
     else:
-        buckets = defaultdict(dict)
-        for key, rows in zip(keys, data):
-            last_end = None
-            for ts, value, stop, *_ in rows:
-                instant = parse_iso(ts)
-                if metric == HR:
-                    # Last value per recorder per UTC second.
-                    buckets[instant.replace(microsecond=0)][key] = [ts, value, key]
-                else:
-                    if last_end and instant < last_end:
-                        raise ValueError("Overlapping step intervals. Inspect one device.")
-                    last_end = parse_iso(stop) if stop else None
-                    day = instant.astimezone(zone).date()
-                    buckets[day].setdefault(key, []).append((ts, value, stop))
-        if metric == "steps":
-            # Never combine daily totals and intervals, including within a stream.
-            for group in buckets.values():
-                for key, intervals in group.items():
-                    total = 0
-                    for ts, value, stop in intervals:
-                        if len(intervals) > 1 and (not stop or stop <= ts):
-                            raise ValueError("Ambiguous step intervals. Inspect one device.")
-                        total += value
-                    group[key] = [intervals[0][0], total, key]
-        ordered = [buckets[k] for k in sorted(buckets)]
-        result["alignment"] = "UTC second" if metric == HR else "local start day, window only"
-        if mode == "compare":
-            differences = [abs(b[primary][1] - b[secondary][1]) for b in ordered if len(b) == 2]
-            result.update(comparison_sampled=sum(secondary in b for b in ordered) > limit,
-                          paired=len(differences),
-                          mean_absolute_difference=round(fmean(differences), 2) if differences else None,
-                          comparison=_sample([b[secondary] for b in ordered if secondary in b], limit))
-            selected = [b[primary] for b in ordered if primary in b]
+        result["alignment"] = "UTC second" if metric == HR else "local start day"
+        if metric == HR:
+            _heart(rows, keys, counts, trace, other, result, agreement)
         else:
-            selected = [b.get(primary) or b[secondary] for b in ordered]
-            result["fallback_count"] = sum(r[2] == secondary for r in selected)
-    result.update(rows=_sample(selected, limit), n=len(selected),
-                  selected_counts=dict(Counter(r[2] for r in selected)),
-                  sampled=len(selected) > limit)
-    if selected and mode == "unified" and metric == "steps":
-        result["total"] = sum(r[1] for r in selected)
+            _steps(rows, zone, end, keys, counts, result, trace, other, agreement)
+        if mode == "compare":
+            result.update(comparison_sampled=other.n > limit, paired=agreement.n,
+                          mean_absolute_difference=round(agreement.diff/agreement.n, 2) if agreement.n else None,
+                          correlation=agreement.correlation(), comparison=other.rows(),
+                          unmatched=[trace.n-agreement.n, other.n-agreement.n])
+        else:
+            result["fallback_count"] = trace.n - trace.counts[primary]
+    result.update(rows=trace.rows(), n=trace.n, selected_counts=dict(trace.counts),
+                  sampled=trace.n > limit, minimum=trace.low, maximum=trace.high,
+                  mean=round(trace.total/trace.n, 2) if trace.n else None)
     return result
 
 

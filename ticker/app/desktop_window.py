@@ -221,6 +221,12 @@ class Window(QMainWindow):
         selectors.addWidget(self.range, 1)
         chart_layout.addLayout(selectors)
         devices = QHBoxLayout()
+        self.context = QComboBox()
+        self.context.setAccessibleName("Recording context")
+        for title, key in (("All readings", "all"), ("Workouts", "workout"), ("Outside workouts", "daily")):
+            self.context.addItem(title, key)
+        self.context.currentIndexChanged.connect(self.context_changed)
+        selectors.addWidget(self.context)
         self.mode = QComboBox()
         self.mode.setAccessibleName("Trend view")
         self.mode.addItem("By source", "source")
@@ -233,9 +239,16 @@ class Window(QMainWindow):
             combo.setAccessibleName(title)
             combo.currentIndexChanged.connect(self.change_view)
             devices.addWidget(combo)
-        self.save_view = button("Remember view", self.remember_view, devices)
+        options = QHBoxLayout()
+        self.extra = QComboBox()
+        self.extra.setAccessibleName("Third recorder")
+        self.extra.currentIndexChanged.connect(self.request_series)
+        options.addWidget(self.extra)
+        self.alias_button = button("Name physical device…", self.name_device, options)
+        self.save_view = button("Remember view", self.remember_view, options)
         self.save_view.setEnabled(False)
         chart_layout.addLayout(devices)
+        chart_layout.addLayout(options)
         self.explanation = label()
         chart_layout.addWidget(self.explanation)
         self.trend = Chart()
@@ -282,6 +295,10 @@ class Window(QMainWindow):
         recording.addWidget(self.recording_name, 1)
         self.record_button = button("Start recording", self.record, recording)
         self.record_button.setEnabled(False)
+        self.pause = button("Pause", self.toggle_pause, recording)
+        self.lap = button("Lap", lambda: self.submit("marker", kind="lap"), recording)
+        self.pause.setEnabled(False)
+        self.lap.setEnabled(False)
         body.addLayout(recording)
         self.session_status = label("Not recording")
         body.addWidget(self.session_status)
@@ -476,7 +493,9 @@ class Window(QMainWindow):
             widget.setEnabled(bool(connect.get(vendor)) and vendor not in running)
             widget.setToolTip("A secure OS keyring and the provider's configured integration are required."
                               if not widget.isEnabled() else "")
-        self.footer.setText("Local data · {} source(s)".format(len(state.get("sources", []))))
+        recovered = state.get("app", {}).get("recovered")
+        suffix = f" · {recovered} interrupted recording(s) recovered" if recovered else ""
+        self.footer.setText("Local data · {} source(s)".format(len(state.get("sources", []))) + suffix)
         if state.get("app", {}).get("problem"):
             self.notice.setText("Data unavailable: " + state["app"]["problem"])
         if self.nav.currentIndex() == 2:
@@ -522,6 +541,10 @@ class Window(QMainWindow):
             self.live_source.setCurrentIndex(index)
         self.live_source.setEnabled(not data.get("pinned") and not data.get("session"))
         session = data.get("session")
+        paused = bool(session and session.get("paused"))
+        self.pause.setEnabled(bool(session) and "marker" not in self.pending)
+        self.pause.setText("Resume" if paused else "Pause")
+        self.lap.setEnabled(self.pause.isEnabled() and not paused)
         self.record_button.setText("Stop and save" if session else "Start recording")
         self.record_button.setEnabled(bool(session or (data.get("status") == "connected"
                                                      and data.get("logging"))) and not self._closing)
@@ -530,13 +553,45 @@ class Window(QMainWindow):
             seconds = session["elapsed_s"]
             message = "Recording · {:02d}:{:02d} · {} readings · average {}".format(
                 seconds // 60, seconds % 60, session["n"], display_value(session["avg"], "bpm"))
-            self.session_status.setText(message)
-            self.recording_indicator.setText("● Recording {:02d}:{:02d}".format(seconds // 60, seconds % 60))
+            if paused:
+                message = message.replace("Recording", "Paused")
+            self.session_status.setText(message + f" · {session.get('laps', 0)} laps")
+            status = "Paused" if paused else "Recording"
+            self.recording_indicator.setText(f"● {status} {seconds // 60:02d}:{seconds % 60:02d}")
             self.tray.setToolTip("Ticker · recording")
         else:
             self.session_status.setText("Not recording")
             self.recording_indicator.setText("")
             self.tray.setToolTip("Ticker")
+
+    def toggle_pause(self):
+        session = self.live_state.get("session") or {}
+        self.submit("marker", kind="resume" if session.get("paused") else "pause")
+
+    def name_device(self):
+        did = self.primary.currentData(Qt.ItemDataRole.UserRole + 1)
+        if not did:
+            return
+        name, ok = QInputDialog.getText(
+            self, "Physical recorder",
+            "Use the same name for routes from one recorder. Leave blank to remove the link.",
+            text=self.primary.currentData(Qt.ItemDataRole.UserRole + 2) or "")
+        if ok:
+            self.submit("device_change", action="alias", device_id=did, name=name)
+
+    def preference_key(self):
+        metric = self.metric_combo.currentData()
+        context = self.context.currentData()
+        return metric if context == "all" else f"{metric}/{context}"
+
+    def context_changed(self, *_):
+        if self._loaded_metric and self.mode.currentData() != "source":
+            saved = self._preferences.get(self.preference_key())
+            if isinstance(saved, dict) and saved.get("view"):
+                self._loaded_metric = None
+                self.populate_views(self._view_payload)
+            else:
+                self.request_series()
 
     def metric_changed(self, *_):
         self._loaded_metric = None
@@ -554,6 +609,10 @@ class Window(QMainWindow):
         mode = self.mode.currentData()
         pair = mode in ("unified", "compare")
         self.source.setVisible(mode == "source")
+        self.context.setVisible(mode != "source")
+        self.alias_button.setVisible(mode != "source")
+        self.alias_button.setEnabled(bool(self.primary.currentData(Qt.ItemDataRole.UserRole + 1)))
+        self.extra.setVisible(mode == "unified")
         self.primary.setVisible(mode != "source")
         self.secondary.setVisible(pair)
         self.request_series()
@@ -561,19 +620,19 @@ class Window(QMainWindow):
     def remember_view(self):
         metric = self.metric_combo.currentData()
         if metric and self.save_view.isEnabled():
-            self._preferences = {**self._preferences, metric: self.series_selection()}
-            self.save_preferences()
-
-    def save_preferences(self):
-        views = {**self.state.get("device_views", {}), self._db_key: self._preferences}
-        self.submit("settings", device_views=views)
+            selection = self.series_selection()
+            key = self.preference_key() if "view" in selection else metric
+            self._preferences = {**self._preferences, key: selection}
+            self.submit("device_change", action="preference", selection=selection)
 
     def series_selection(self):
         mode = self.mode.currentData()
         selection = {"metric": self.metric_combo.currentData(), "days": self.range.currentData(),
                      "source_id": self.source.currentData() if mode == "source" else None}
         if mode != "source":
-            selection.update(view=mode, primary=self.primary.currentData())
+            selection.update(view=mode, primary=self.primary.currentData(), context=self.context.currentData())
+            if mode == "unified" and self.extra.currentData():
+                selection["fallbacks"] = [self.extra.currentData()]
             if mode != "device":
                 selection["secondary"] = self.secondary.currentData()
         return selection
@@ -588,10 +647,12 @@ class Window(QMainWindow):
         if pair:
             valid = (metric in ("heart_rate_bpm", "steps") and selection["secondary"]
                      and selection["primary"] != selection["secondary"])
+        if valid and selection.get("fallbacks"):
+            valid = selection["fallbacks"][0] not in (selection["primary"], selection["secondary"])
         self.save_view.setEnabled(bool(valid))
         self.explanation.setText("")
         if not valid:
-            self.trend.set_points([], empty="Choose two different recorders for heart rate or steps"
+            self.trend.set_points([], empty="Choose distinct recorders for heart rate or steps"
                                   if pair else "No readings available")
             return
         if selection != getattr(self, "_last_selection", None):
@@ -601,18 +662,26 @@ class Window(QMainWindow):
 
     def populate_views(self, payload):
         first = self._loaded_metric != payload["metric"]
-        saved = self._preferences.get(payload["metric"], {}) if first else {}
+        self._view_payload = payload
+        saved = self._preferences.get(self.preference_key(), {}) if first else {}
         if not isinstance(saved, dict):
             saved = {}
         for combo, field, entries, key in (
                 (self.source, "source_id", payload["sources"], "id"),
                 (self.primary, "primary", payload.get("devices", []), "key"),
-                (self.secondary, "secondary", payload.get("devices", []), "key")):
+                (self.secondary, "secondary", payload.get("devices", []), "key"),
+                (self.extra, "fallbacks", payload.get("devices", []), "key")):
             choice = saved.get(field) if first else combo.currentData()
             combo.blockSignals(True)
             combo.clear()
+            if combo == self.extra:
+                combo.addItem("No third recorder", None)
+                if isinstance(choice, list):
+                    choice = next(iter(choice), None)
             for item in entries:
                 combo.addItem(item["name"], item[key])
+                combo.setItemData(combo.count()-1, item.get("device_id"), Qt.ItemDataRole.UserRole + 1)
+                combo.setItemData(combo.count()-1, item.get("alias"), Qt.ItemDataRole.UserRole + 2)
                 if item.get("last"):
                     combo.setItemData(combo.count()-1, "Last reading · " + stamp(item["last"]),
                                       Qt.ItemDataRole.ToolTipRole)
@@ -622,7 +691,8 @@ class Window(QMainWindow):
             combo.setCurrentIndex(index)
             combo.blockSignals(False)
         if first:
-            self.mode.setCurrentIndex(max(0, self.mode.findData(saved.get("view", "source"))))
+            default_mode = "source" if self.context.currentData() == "all" else "device"
+            self.mode.setCurrentIndex(max(0, self.mode.findData(saved.get("view", default_mode))))
             if "days" in saved:
                 self.range.setCurrentIndex(max(0, self.range.findData(saved["days"])))
         self._loaded_metric = payload["metric"]
@@ -660,7 +730,7 @@ class Window(QMainWindow):
     def review_group(self):
         group = self.active_group()
         if group:
-            self._groups = [g for g in self._groups if g != group]
+            self.submit("device_change", action="ungroup", leader=group[0])
         else:
             current = self._selected_session
             matches = candidates(self._recordings, current)
@@ -684,10 +754,7 @@ class Window(QMainWindow):
             dialog.deleteLater()
             if not accepted or not selected or current != self._selected_session:
                 return
-            self._groups = self._groups + [[current, *selected]]
-        self._preferences = {**self._preferences, "groups": self._groups}
-        self.save_preferences()
-        self.render_sessions({"rows": self._recordings})
+            self.submit("device_change", action="group", members=[current, *selected])
 
     def render_sessions(self, payload):
         rows = payload.get("rows", [])
@@ -892,6 +959,8 @@ class Window(QMainWindow):
         self.pending.discard(name)
         if name not in {"sources", "series", "sessions", "session", "ask_status", "ask_config"}:
             self.notice.setText("Ready · " + name.replace("_", " ") + " completed")
+        if name == "device_change" and payload.get("action") == "alias":
+            self.controller.submit("sources", metric=self.metric_combo.currentData())
         if name == "sources" and payload["metric"] == self.metric_combo.currentData():
             self.populate_views(payload)
         elif name == "series" and payload.get("selection") == self.series_selection():
@@ -899,13 +968,19 @@ class Window(QMainWindow):
             self.trend.set_points(chart_points(payload), payload.get("unit"), comparison=other)
             if payload.get("mode") == "compare":
                 delta = payload["mean_absolute_difference"]
+                lag = payload.get("estimated_lag_s")
+                detail = f" · Estimated lag {lag:+d} s" if lag is not None else ""
+                if payload.get("correlation") is not None:
+                    detail += f" · Correlation {payload['correlation']:.3f}"
                 self.explanation.setText(
                     f"Solid · {self.primary.currentText()}   /   Dashed · {self.secondary.currentText()}"
                     f"   ·   {payload['paired']} paired   ·   Mean absolute difference "
-                    f"{display_value(delta, payload['unit'])}   ·   {payload['alignment']}. "
+                    f"{display_value(delta, payload['unit'])}   ·   {payload['alignment']}{detail}. "
                     "Recorders may share a sensor.")
             elif payload.get("mode") == "unified":
                 total = f"   ·   {payload['total']:g} steps" if "total" in payload else ""
+                if payload.get("excluded_overlaps") or payload.get("excluded_boundary_intervals"):
+                    total += " · Overlapping or partial intervals excluded"
                 self.explanation.setText(
                     f"Primary first per {payload['alignment']}   ·   "
                     f"{payload['fallback_count']} of {payload['n']} from fallback{total}")
@@ -913,11 +988,16 @@ class Window(QMainWindow):
             self.render_sessions(payload)
         elif name == "session" and payload["session"]["id"] == self._selected_session:
             session = payload["session"]
-            self.history_detail.setText("Source window · {} · {} · {} → {} · {:g} min\n{}".format(
+            scope = "Recording" if payload.get("scope") == "recording" else "Source window"
+            self.history_detail.setText(scope + " · {} · {} · {} → {} · {:g} min\n{}".format(
                 session["label"] or session["kind"], session["source"], stamp(session["start"]),
                 stamp(session["end"]) if session["end"] else "In progress", session["duration_min"],
                 " · ".join("{}: {}".format(metric_label(m["metric"]), display_value(m.get("total", m["mean"]), m["unit"]))
                             for m in payload.get("metrics", []))))
+            events = payload.get("events", [])
+            if events:
+                summary = " · ".join(f"{e['kind']} {e['elapsed_s']}s" for e in events[-8:])
+                self.history_detail.setText(self.history_detail.text() + "\n" + summary)
             self.session_chart.set_points(chart_points(payload.get("heart_rate", {})))
             self.export_button.setEnabled(bool(payload.get("heart_rate")))
         elif name == "scan" and self._device_combo is not None:

@@ -1,38 +1,70 @@
-# Device lab
+# Ticker device lab
 
-Run from a checkout with Ticker's normal dependencies installed. Choose a new
-directory for each run. The simulator refuses any existing directory and
-never opens the regular database. The generated demo has no linked accounts.
-Use the desktop launch command with the explicit demo path.
+Use a checkout with the normal desktop dependencies installed. Start with the
+isolated replay. Each run requires a new directory. The simulator does not
+open the normal database, sign into an account, start a web server, or use a
+Bluetooth radio.
 
-    python -m ticker.simulator ticker-demo
-    python -m ticker.app.main --db ticker-demo/demo.sqlite3 --port 0
+    python -m ticker.simulator --replay ticker-lab
+    python -m ticker.app.main --db ticker-lab/demo.sqlite3 --port 0
 
-On Overview select Heart rate and 7 days, then try these views.
+The first command runs a five-minute workout without waiting five minutes.
+A virtual strap sends status and sample messages through LiveMonitor and
+SessionLogger. A watch fixture passes twice through the FIT importer. A mock
+day response passes through the Garmin heart-rate parser and normalizer.
+The file is an internal parser fixture with placeholder CRC bytes. The
+simulator does not emulate a BLE radio or test the Garmin account API.
 
-| View | Pick | Expected result for the default five minutes |
-| --- | --- | --- |
-| By device | Chest strap | 290 recorded seconds, with a ten-second gap |
-| Unified | Chest strap then Wrist watch | 300 seconds, 10 from fallback |
-| Compare | Chest strap and Wrist watch | 290 paired seconds and a mean absolute difference of 4.3 bpm |
-| Compare | Wrist watch and Watch export | 300 pairs, zero difference |
-| Unified, Steps | Wrist watch then Watch export | 810 steps counted once |
+The replay saves a recorder order and groups the two sessions. It then reopens
+the file and checks the result with the same tool used by MCP. The desktop
+should restore the Unified trend automatically. In History there are two
+recordings linked to one activity. Raw export contains only attached samples.
 
-Remember view saves the trend choices per database path and metric in local
-settings. Summary cards show latest observations with their original sources.
-History suggests finished manual or workout recordings from different routes
-when both endpoints are within 30 seconds and the recordings overlap.
-Review them before grouping. Group labels are local to desktop History and can
-be removed. Grouping leaves the original sessions and MCP counts intact.
-The regular trace covers the source window. Raw export includes only HR rows
-explicitly tagged with the selected session.
+| Check | Expected |
+| --- | --- |
+| Strap | 290 samples with a ten-second dropout |
+| FIT import | 300 samples in one recording, including after reimport |
+| Mock Connect | 300 samples with unknown recorder |
+| Unified | 300 seconds with 10 watch fallbacks |
+| Compare strap to FIT | 290 paired seconds, 10 unmatched watch seconds, estimated lag +2 s |
 
-## Test other scenarios
+## Configure your own views
 
-The simulator drives the existing AsyncStore with synthetic observations and
-session records. It does not pair radios or connect to any vendor. Pass a
-fixed aware timestamp for repeatable tests. Gaps are half-open seconds.
-The steps parameter is a total for the entire simulated interval.
+On Overview, select a metric, then By device, Unified or Compare. In Unified,
+choose primary, secondary and optionally a third route. Choose the context
+and press **Remember view**. Workouts include records attached to workout
+or manual sessions. Outside workouts includes untagged rows, even if their
+timestamps coincide with a workout. This filter describes known associations.
+It cannot identify exercise from an untagged cloud stream.
+
+Use **Name physical device** on the primary recorder to identify routes that
+recorded the same physical device. Reuse a name to link, clear to unlink.
+Comparison rejects two routes with the same explicit alias. A watch can relay
+an external sensor. Neither matching values nor the recorder identity proves
+which sensor measured the signal. Unknown recorders remain source-specific.
+
+History suggests completed workouts and manual sessions from distinct routes
+when both endpoints differ by at most 30 seconds and the sessions overlap.
+Grouping requires explicit selection. Ungrouping leaves original data intact.
+The first selected session identifies the group. A group changes activity
+counts, not the original recordings, durations or exports.
+
+Live recording keeps showing HR during a pause, but excludes paused readings
+and paused time from the live counters. Lap, pause and resume markers persist.
+If the connected address changes, reconnect the original or stop and save.
+At the next exclusive runtime startup, the app closes interrupted manual
+stream sessions at the last stored observation plus one millisecond, or
+the start for empty recordings. This recovers committed data only. Session
+bounds in History represent wall time. Events include active elapsed seconds.
+
+## Additional simulation
+
+    python -m ticker.simulator ticker-steps
+    python -m ticker.app.main --db ticker-steps/demo.sqlite3 --port 0
+
+This direct writer fixture has a strap, watch and duplicate watch export.
+Choose Steps and Unified for 810 steps counted once. Use the Python API to
+create other gaps, biases, delays and per-interval step totals.
 
     from datetime import datetime, timezone
     from ticker.simulator import VirtualDevice, simulate
@@ -43,23 +75,43 @@ The steps parameter is a total for the entire simulated interval.
                  VirtualDevice("B", bias=-3, lag=2, gaps=((30, 50),)),
              ])
 
-Run the focused suite with the following command.
+## Query contract
 
-    python -m pytest tests/test_device_lab.py tests/test_desktop.py
+Call get_timeseries with metric and view set to devices for recorder keys.
+Use primary for device and add secondary for compare or unified. Unified
+also accepts fallbacks, an ordered array of up to six additional keys. Set
+view to preferred to use the desktop's saved device choice for the specified
+context (all, workout or daily). Supply start and end explicitly for a
+reproducible window. Saved plot ranges do not override MCP query bounds.
+Ordinary source queries retain their existing scope. Example arguments follow.
 
-## Data semantics
+    {"metric":"heart_rate_bpm","view":"preferred","context":"all","start":"-7d"}
 
-Call get_timeseries with metric and view set to devices to list recorder keys.
-Use the returned key as primary for device and add secondary for compare or
-unified. Supply start and end to bound the query. Existing source queries
-are unchanged. Unknown recorder rows stay separate under source:0. The device
-identifies the session recorder, which can relay a different sensor. Never
-interpret matching traces as proof of independent measurements.
+- HR picks the last value per UTC second per recorder, then the first
+  available recorder in priority order. Counts and agreement metrics are
+  computed before reducing the plot. Lag searches ±5 seconds using Pearson
+  correlation with at least 30 pairs and 80% of the zero-lag pair count.
+  Positive means the secondary trails the primary. Correlation below 0.7
+  yields no delay estimate. Smooth signals can make this estimate ambiguous.
+- Unified steps admit complete non-overlapping intervals in priority order.
+  Never prorate partial overlaps. A missing end reserves the local day.
+  Only starts in the requested window are read. Intervals ending beyond it
+  are excluded. Partial days can undercount. Conflicting intervals within
+  one route are rejected. Comparisons use local start-day totals.
+  The step query limit is 100,000 intervals. Long queries also have a time budget.
+- list_sessions returns the raw total and, when groups exist, activity_total
+  and activity_ids. get_session returns linked recording IDs and events for
+  attached recordings. Legacy untagged sessions can use a source window.
+- Schema 5 adds recorder provenance, aliases, preferences, groups and events.
+  Existing databases get the standard versioned backup before upgrade. A v4
+  app cannot open an upgraded file. Keep the backup if testing on a copy.
+  Legacy FIT rows without recorder metadata can gain it by reimporting the file.
 
-HR chooses the last reading per UTC second per stream. Steps use one stream
-per local start day within the requested window. Partial primary coverage can
-undercount a day. Intervals are not split across midnight. Conflicting intervals
-within a recorder are rejected. Neither mode infers physical identity.
-Comparisons use only matched buckets. Totals and differences precede plot
-sampling. Device views accept up to 200,000 observations per selected stream.
-Choose a shorter range or the ordinary source view for larger histories.
+## Validation
+
+    python -m pytest tests/test_recorder_pipeline.py tests/test_device_lab.py tests/test_app_live.py tests/test_desktop.py
+    python -m ticker.db.schema_snapshot --check
+
+The pipeline test checks backup and restore, the actual loopback MCP endpoint
+and the desktop reader against the same saved query. All tests use synthetic
+measurements and temporary databases.

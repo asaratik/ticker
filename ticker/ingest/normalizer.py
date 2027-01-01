@@ -17,6 +17,7 @@ wrong dashboards is one that doesn't.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import logging
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -62,6 +63,7 @@ class Normalizer:
         self.source_id = source_id
         self.batch_size = tconfig.NORMALIZE_BATCH if batch_size is None else batch_size
         self.on_reject = on_reject
+        self._rr_origin = None
         self._hrv = RmssdWindow() if derive_hrv else None
         self._batch: List[Observation] = []
         self.accepted = 0
@@ -102,7 +104,15 @@ class Normalizer:
     def _derive(self, obs: Observation) -> Optional[Observation]:
         if self._hrv is None or obs.metric != "rr_interval_ms":
             return None
-        return self._hrv.feed(obs.ts, obs.value)
+        origin = (obs.recorder_id, obs.session_key)
+        if origin != self._rr_origin:
+            self._hrv = RmssdWindow()
+            self._rr_origin = origin
+        derived = self._hrv.feed(obs.ts, obs.value)
+        if derived is None:
+            return None
+        return replace(derived, recorder_id=obs.recorder_id, session_key=obs.session_key,
+                       external_id=f"rmssd:{obs.recorder_id}" if obs.recorder_id else "")
 
     def _check(self, obs: Observation) -> bool:
         low, high = SANITY_RANGES.get(obs.metric, (float("-inf"), float("inf")))

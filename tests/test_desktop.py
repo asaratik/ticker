@@ -519,7 +519,7 @@ def test_device_controls_with_production_writer(window, tmp_path):
         assert "10 of 300" in win.explanation.text()
         assert not win.trend.comparison
         win.save_view.click()
-        assert controller.calls[-1][1]["device_views"][""]["heart_rate_bpm"]["view"] == "unified"
+        assert controller.calls[-1][1]["selection"]["view"] == "unified"
         win.metric_combo.setCurrentText("Steps")
         request, args = controller.calls[-1]
         controller.result.emit(request, worker.dispatch(request, args))

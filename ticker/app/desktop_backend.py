@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
 
 from ticker.app.desktop_data import Reader
+from ticker.device_settings import preferences
 
 
 class Worker(QObject):
@@ -51,7 +52,11 @@ class Worker(QObject):
             if self.ticks % 5 == 0:
                 state = self.runtime.state()
                 state["latest"] = self.reader.latest(adaptive=True)
-                state["device_views"] = self.runtime.settings.device_views
+                with self.reader.db.session() as conn:
+                    saved = preferences(conn)
+                db_key = str(self.runtime.db_path)
+                old = self.runtime.settings.device_views.get(db_key, {})
+                state["device_views"] = {db_key: {**(old if isinstance(old, dict) else {}), **saved}}
                 state["desktop"] = {
                     "keep_running": self.runtime.settings.desktop_keep_running,
                     "appearance": self.runtime.settings.desktop_appearance}
@@ -70,7 +75,7 @@ class Worker(QObject):
         try:
             answer = self.dispatch(name, args)
             self.result.emit(name, answer)
-            if name in {"start", "stop", "live_source", "settings", "sync", "disconnect",
+            if name in {"start", "stop", "marker", "device_change", "live_source", "settings", "sync", "disconnect",
                         "oura", "fitbit", "garmin", "garmin_code", "import"}:
                 self.ticks = 0
                 self.refresh()
@@ -110,6 +115,11 @@ class Worker(QObject):
                         [uuid.lower() for uuid in adv.service_uuids]]
 
             return asyncio.run(discover())
+        if name == "device_change":
+            rt.writer.device_change(**args).result(timeout=15)
+            return args
+        if name == "marker":
+            return rt.live.mark(args["kind"])
         if name == "start":
             return rt.live.start_session(args.get("label"))
         if name == "stop":

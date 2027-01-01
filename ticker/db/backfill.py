@@ -20,7 +20,7 @@ import argparse
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional
 
 from ticker import config as tconfig
 from ticker.db import queries, store
@@ -32,7 +32,7 @@ from ticker.model import iso_utc, now_iso, parse_iso
 def backfill_hrv(conn, source_id: Optional[int] = None) -> int:
     """Derive hrv_rmssd_ms from stored RR intervals. Returns rows changed.
 
-    RR intervals are grouped by (source, session) before being fed to the
+    RR intervals are grouped by (source, recorder, session, resume segment) before being fed to the
     rolling window: a window that spanned two sessions -- or two devices --
     would compute a beat-to-beat difference across a gap of hours and report
     it as heart rate variability.
@@ -40,29 +40,33 @@ def backfill_hrv(conn, source_id: Optional[int] = None) -> int:
     rr_metric = queries.metric_id(conn, "rr_interval_ms")
     hrv_metric = queries.metric_id(conn, "hrv_rmssd_ms")
 
-    sql = ("SELECT source_id, session_id, ts, value FROM observations "
+    sql = ("SELECT source_id, recorder_id, session_id, ts, value, "
+           "(SELECT MAX(e.id) FROM session_events e WHERE e.session_id=o.session_id "
+           "AND e.kind='resume' AND e.ts<=o.ts) FROM observations o "
            "WHERE metric_id = ?")
     params: List[object] = [rr_metric]
     if source_id is not None:
         sql += " AND source_id = ?"
         params.append(source_id)
-    sql += " ORDER BY source_id, session_id, ts, id"
+    sql += " ORDER BY source_id, recorder_id, session_id, ts, id"
 
-    groups: Dict[Tuple[int, Optional[int]], RmssdWindow] = {}
+    previous = None
+    window = RmssdWindow()
     rows: List[tuple] = []
     ingested = now_iso()
 
-    for src, session_id, ts, value in conn.execute(sql, params):
-        key = (src, session_id)
-        window = groups.get(key)
-        if window is None:
-            window = groups[key] = RmssdWindow()
+    for src, recorder, session_id, ts, value, segment in conn.execute(sql, params):
+        key = (src, recorder, session_id, segment)
+        if key != previous:
+            previous = key
+            window = RmssdWindow()
         derived = window.feed(parse_iso(ts), value)
         if derived is not None:
             rows.append((src, hrv_metric, session_id,
                          iso_utc(derived.ts),
                          iso_utc(derived.end_ts) if derived.end_ts else None,
-                         float(derived.value), None, "", ingested))
+                         float(derived.value), None, f"rmssd:{recorder}" if recorder else "",
+                         ingested, recorder))
 
     if not rows:
         return 0

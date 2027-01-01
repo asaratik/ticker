@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ticker import config as tconfig, devices
+from ticker import config as tconfig, devices, device_settings
 from ticker.db import queries
 from ticker.mcp import sleep as sleeplib
 from ticker.mcp.readonly import DatabaseUnavailable, QueryTimeout
@@ -192,8 +192,12 @@ SPECS = (
                            "maximum": MAX_POINTS_LIMIT,
                            "description": "Most points to return. Default "
                                           "{}.".format(MAX_POINTS_DEFAULT)},
-            "view": {"type": "string", "enum": ["devices", "device", "unified", "compare"],
-                     "description": "List devices first. Unified prefers primary then secondary per HR second or whole local step day. Compare uses same alignment. Recorder may relay the same sensor."},
+            "view": {"type": "string", "enum": ["devices", "device", "unified", "compare", "preferred"],
+                     "description": "List devices for keys. Preferred applies a saved device selection. Unified uses priority per HR second or complete step interval. Compare pairs HR seconds or local step days. Recorder may relay another sensor."},
+            "context": {"type": "string", "enum": ["all", "workout", "daily"],
+                        "description": "Workout includes attached exercise records. Daily excludes those records."},
+            "fallbacks": {"type": "array", "items": {"type": "string"}, "maxItems": 6,
+                          "description": "Additional ordered recorder keys after secondary, unified only."},
             "primary": {"type": "string", "description": "Recorder key from devices."},
             "secondary": {"type": "string", "description": "Second key for unified or compare."},
             "source_id": _SOURCE_ID,
@@ -205,7 +209,7 @@ SPECS = (
         "the Ticker app (kind 'manual'), vendor workouts ('workout') and "
         "sleep periods ('sleep'), with source, device, local start and end, "
         "duration and how many readings each holds. An end of null means "
-        "still in progress. Use get_session for what happened inside one.",
+        "still in progress. When grouped, activity_total counts each linked activity once and activity_ids maps recordings to leaders. Use get_session for detail.",
         {
             "start": _when("Window start", "30 days before end"),
             "end": _when("Window end", "now"),
@@ -219,7 +223,7 @@ SPECS = (
     ToolSpec(
         "get_session", "One session in detail",
         "One session in detail: its bounds; count, mean, min and max of "
-        "every metric its source recorded while it ran; minutes in each "
+        "attached workout metrics or a source window for untagged sessions, recording events, related recordings, minutes in each "
         "sleep stage when it is a sleep; and a bucketed heart-rate trace.",
         {
             "session_id": {"type": "integer",
@@ -301,7 +305,7 @@ COMPACT_TOOLS = {
                          "a date range, with typical, lowest and highest day.",
     "get_sleep": "Sleep per night: bedtime, wake, minutes asleep, stages, "
                  "efficiency, heart rate while asleep.",
-    "get_timeseries": "Readings by time. Use view devices for recorder keys, then primary and secondary to compare or unify HR seconds or step days.",
+    "get_timeseries": "Use preferred for saved rules, devices for keys, or compare/unified with primary and secondary keys.",
     "list_sessions": "Workouts, recordings and sleeps in a time window, newest first.",
     "get_session": "One session in detail, by its id from list_sessions.",
 }
@@ -888,14 +892,24 @@ class Tools:
                           MAX_POINTS_LIMIT)
         source_id = self._source_arg(conn, args)
         mode = _str(args, "view")
-        if mode or "primary" in args or "secondary" in args:
+        if mode or any(k in args for k in ("view", "primary", "secondary", "context", "fallbacks")):
             if source_id is not None or "bucket" in args:
                 raise ToolError("Device views use recorder keys and automatic sampling")
-            if mode == "devices":
-                return {"devices": devices.streams(conn, metric["name"])}
+            context = _str(args, "context", "all", ("all", "workout", "daily"))
+            if mode in ("preferred", "devices"):
+                if any(k in args for k in ("primary", "secondary", "fallbacks")):
+                    raise ToolError("This view does not take explicit recorders")
+                key = metric["name"] if context == "all" else metric["name"] + "/" + context
+                saved = device_settings.preferences(conn).get(key, {})
+                if mode == "devices":
+                    return {"devices": devices.streams(conn, metric["name"]), "preferred": saved}
+                if not saved.get("view"):
+                    raise ToolError("No saved device selection for this metric and context")
+                args, mode = saved, saved["view"]
             try:
                 return devices.view(conn, metric["name"], since, until, self.zone, mode,
-                                    args.get("primary"), args.get("secondary"), max_points)
+                                    args.get("primary"), args.get("secondary"), max_points,
+                                    args.get("fallbacks"), context)
             except ValueError as exc:
                 raise ToolError(str(exc)) from exc
         out: Dict[str, Any] = {
@@ -1029,6 +1043,13 @@ class Tools:
                         "end", "duration_min", "readings"],
             "rows": rows,
         }
+        if conn.execute("SELECT 1 FROM activity_members LIMIT 1").fetchone():
+            out["activity_total"] = conn.execute(
+                "SELECT COUNT(DISTINCT COALESCE(a.leader_id,s.id)) FROM sessions s "
+                "LEFT JOIN activity_members a ON a.session_id=s.id WHERE " + clause, params).fetchone()[0]
+            out["activity_ids"] = {str(sid): leader for sid, leader in conn.execute(
+                "SELECT session_id,leader_id FROM activity_members WHERE session_id IN ("
+                + ",".join("?" for _ in rows) + ")", [r[0] for r in rows])} if rows else {}
         if total > len(rows):
             out["note"] = ("showing the newest {} of {}; narrow the window or "
                            "raise limit".format(len(rows), total))
@@ -1053,6 +1074,46 @@ class Tools:
         start = parse_iso(start_ts)
         end = parse_iso(end_ts) if end_ts else self.now()
         lo, hi = iso_utc(start), iso_utc(end)
+
+        if kind in ("manual", "workout") and (attached or device or model):
+            # Overlapping FIT files can belong to different devices under one source.
+            # Restrict workout summaries and exports to explicitly attached rows.
+            metrics = []
+            for name, unit, value_kind, n, avg, low, high, total in conn.execute(
+                    "SELECT m.name,m.unit,m.value_kind,COUNT(*),AVG(o.value),MIN(o.value),"
+                    "MAX(o.value),SUM(o.value) FROM observations o JOIN metrics m ON m.id=o.metric_id "
+                    "WHERE o.session_id=? AND o.source_id=? AND m.value_kind!='categorical' "
+                    "GROUP BY m.id ORDER BY m.name", (session_id, source_id)):
+                item = dict(metric=name, unit=unit, n=n, mean=_num(avg), min=_num(low), max=_num(high))
+                if value_kind in ("cumulative", "interval"):
+                    item["total"] = _num(total)
+                metrics.append(item)
+            trace = devices.Trace(max_points)
+            for ts, value in conn.execute(
+                    "SELECT o.ts,o.value FROM observations o JOIN metrics m ON m.id=o.metric_id "
+                    "WHERE o.session_id=? AND o.source_id=? AND m.name='heart_rate_bpm' ORDER BY o.ts,o.id",
+                    (session_id, source_id)):
+                trace.add([ts, value, session_id])
+            result = {"session": {"id": session_id, "kind": kind, "label": label,
+                                  "source": source, "device": device or model,
+                                  "start": self._local(start), "end": self._local(end_ts),
+                                  "in_progress": end_ts is None,
+                                  "duration_min": _num((end-start).total_seconds()/60),
+                                  "readings_attached": attached},
+                      "scope": "recording", "metrics": metrics,
+                      "notes": ["Only readings attached to this recording are included."]}
+            if trace.n:
+                result["heart_rate"] = {"bucket": "sampled" if trace.n > max_points else "raw",
+                                        "columns": ["time", "value"],
+                                        "rows": [[self._local(t), v] for t, v, _ in trace.rows()]}
+            result["events"] = [{"kind": event, "time": self._local(ts), "elapsed_s": elapsed}
+                                for event, ts, elapsed in conn.execute(
+                "SELECT kind,ts,elapsed_s FROM session_events WHERE session_id=? ORDER BY id LIMIT 500",
+                (session_id,))]
+            result["related_recordings"] = [r[0] for r in conn.execute(
+                "SELECT session_id FROM activity_members WHERE leader_id=(SELECT leader_id "
+                "FROM activity_members WHERE session_id=?) ORDER BY session_id", (session_id,))]
+            return result
 
         # Everything the session's own source recorded while it ran, not
         # just rows tagged with it: a vendor's sleep carries its stages,
