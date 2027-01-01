@@ -150,7 +150,12 @@ class Runtime:
             self._lock.require()
         try:
             # Migrate once, before any reader or writer touches the file.
-            store.connect(self.db_path).close()
+            from ticker.device_settings import recover
+            conn = store.connect(self.db_path)
+            try:
+                self.recovered = recover(conn)
+            finally:
+                conn.close()
         except Exception:
             self._release_lock()
             raise
@@ -265,7 +270,7 @@ class Runtime:
             "app": {"version": package_version(), "db": str(self.db_path),
                     "started": self.started_at, "url": url,
                     "timezone": overview.get("timezone"),
-                    "problem": problem},
+                    "problem": problem, "recovered": self.recovered},
             # App-level, not per source: a storage fault stops every source.
             "storage": {"fault": self.writer.fault if self.writer else None,
                         "dropped": self.writer.dropped if self.writer else 0},

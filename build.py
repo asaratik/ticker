@@ -304,14 +304,16 @@ def smoke_packaged() -> None:
         raise RuntimeError("packaged executable is missing: {}".format(executable))
     with tempfile.TemporaryDirectory(prefix="ticker-build-smoke-") as folder:
         result = Path(folder) / "result.json"
-        completed = subprocess.run(
-            [str(executable), "--smoke-test", str(result)], timeout=45)
-        if completed.returncode or not result.exists():
-            raise RuntimeError("packaged smoke test failed with exit code {}".format(
-                completed.returncode))
-        payload = json.loads(result.read_text(encoding="utf-8"))
-        if payload.get("ok") is not True:
-            raise RuntimeError("packaged smoke test did not report success")
+        try:
+            completed = subprocess.run(
+                [str(executable), "--smoke-test", str(result)], timeout=45)
+        except subprocess.TimeoutExpired as exc:
+            report = result.read_text(encoding="utf-8") if result.exists() else "no report"
+            raise RuntimeError(f"packaged smoke test timed out: {report}") from exc
+        payload = json.loads(result.read_text(encoding="utf-8")) if result.exists() else {}
+        if completed.returncode or payload.get("ok") is not True:
+            detail = payload.get("error", "missing success report")
+            raise RuntimeError(f"packaged smoke test failed with exit code {completed.returncode}: {detail}")
 
 
 def stage_release(platform_name: str, version: str, commit: str,

@@ -13,6 +13,9 @@ Wire format, both accepted so the watch can use whichever is easier:
     GET  /hr?hr=142&rr=812.5,800.0&device=Forerunner
     GET  /health    -> {"ok": true}, for checking reachability from the watch
 
+An optional device_id identifies a recorder across IP changes or a shared
+phone. Omit it to keep using the sender's IP address as the recorder key.
+
 Set config.HTTP_TOKEN and send it as a `token` query parameter or an
 X-Ticker-Token header. When listening beyond loopback, Ticker generates a
 strong pairing token if none was configured and shows it in the status.
@@ -29,6 +32,7 @@ from __future__ import annotations
 import hmac
 import json
 import queue
+import re
 import secrets as pysecrets
 import socket
 import threading
@@ -146,7 +150,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._body_read = False
         parsed = urlparse(self.path)
-        params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        params = {k: v[0] for k, v in parse_qs(parsed.query, keep_blank_values=True).items()}
 
         if parsed.path == "/health":
             self._send_json(200, {"ok": True, "app": "Ticker"})
@@ -161,7 +165,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._body_read = False
         parsed = urlparse(self.path)
-        params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        params = {k: v[0] for k, v in parse_qs(parsed.query, keep_blank_values=True).items()}
 
         if parsed.path != "/hr":
             self._send_json(404, {"ok": False, "error": "not found"})
@@ -230,8 +234,20 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         device = payload.get("device") or None
+        if device is not None and not isinstance(device, str):
+            self._send_json(400, {"ok": False, "error": "device must be a name"})
+            return
+        address = self.client_address[0]
+        if "device_id" in payload:
+            key = payload["device_id"]
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", key):
+                self._send_json(400, {"ok": False, "error": "invalid device_id"})
+                return
+            # Separate the caller's stable key from legacy IP-based addresses.
+            address = "http:" + key
+            device = f"{device} ({key})" if device else key
         self.server.source.record_sample(
-            hr, rr, device_name=device, device_address=self.client_address[0]
+            hr, rr, device_name=device, device_address=address
         )
         self._send_json(200, {"ok": True})
 
@@ -351,6 +367,8 @@ class HTTPHRSource(HRSource):
         # Resolve the bound port: passing port 0 asks the OS to pick one.
         self.port = self._server.server_address[1]
 
+        pairing = " · token {}".format(self.token) if self.token else ""
+        self.emit_status("searching", message=f"Waiting for a watch on {self.url}{pairing}")
         self._serve_thread = threading.Thread(
             target=self._server.serve_forever, kwargs={"poll_interval": 0.2},
             daemon=True,
@@ -359,9 +377,6 @@ class HTTPHRSource(HRSource):
 
         self._watch_thread = threading.Thread(target=self._watch_for_silence, daemon=True)
         self._watch_thread.start()
-
-        pairing = " · token {}".format(self.token) if self.token else ""
-        self.emit_status("searching", message=f"Waiting for a watch on {self.url}{pairing}")
 
     def stop(self):
         if self._stop_event.is_set():
@@ -378,7 +393,8 @@ class HTTPHRSource(HRSource):
             if thread is not None:
                 thread.join(timeout=5)
 
-        self.emit_status("stopped")
+        with self._lock:
+            self.emit_status("stopped")
 
     # -- receiving --------------------------------------------------------
 
@@ -396,24 +412,27 @@ class HTTPHRSource(HRSource):
     def record_sample(self, hr: int, rr_intervals_ms: List[float],
                       device_name: Optional[str] = None,
                       device_address: Optional[str] = None):
-        """Called from a server thread for each accepted reading."""
+        """Queue a sender change and its reading together across HTTP threads."""
         with self._lock:
+            if self._stop_event.is_set():
+                return
             became_connected = not self._connected
+            changed = device_address is not None and device_address != self._device_address
             renamed = device_name is not None and device_name != self._device_name
             self._connected = True
             self._last_sample_at = time.monotonic()
-            if device_name is not None:
+            if changed or device_name is not None:
                 self._device_name = device_name
             if device_address is not None:
                 self._device_address = device_address
             name, address = self._device_name, self._device_address
 
-        # Status first, so the UI is already showing "connected" when the
-        # first bpm lands rather than one reading later.
-        if became_connected or renamed:
-            self.emit_status("connected", device_name=name, device_address=address,
-                             message=f"Receiving from {name or address or 'watch'}")
-        self.emit_sample(hr, rr_intervals_ms)
+            # Keeping both puts under the lock prevents a concurrent sender
+            # from slipping its status between another's status and sample.
+            if became_connected or changed or renamed:
+                self.emit_status("connected", device_name=name, device_address=address,
+                                 message=f"Receiving from {name or address or 'watch'}")
+            self.emit_sample(hr, rr_intervals_ms)
 
     def _watch_for_silence(self):
         """Flip back to "reconnecting" when readings stop arriving.
@@ -431,8 +450,8 @@ class HTTPHRSource(HRSource):
                     continue
                 self._connected = False
                 name = self._device_name
-            self.emit_status(
-                "reconnecting", device_name=name,
-                message=(f"No readings for {self.sample_timeout:.0f}s -- "
-                         f"waiting for {name or 'the watch'}"),
-            )
+                self.emit_status(
+                    "reconnecting", device_name=name,
+                    message=(f"No readings for {self.sample_timeout:.0f}s -- "
+                             f"waiting for {name or 'the watch'}"),
+                )

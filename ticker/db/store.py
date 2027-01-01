@@ -53,15 +53,17 @@ log = logging.getLogger(__name__)
 UPSERT_OBSERVATION = (
     "INSERT INTO observations "
     "(source_id, metric_id, session_id, ts, end_ts, value, text_value, "
-    " external_id, ingested_at) "
-    "VALUES (?,?,?,?,?,?,?,?,?) "
+    " external_id, ingested_at, recorder_id) "
+    "VALUES (?,?,?,?,?,?,?,?,?,?) "
     "ON CONFLICT (source_id, metric_id, ts, external_id) DO UPDATE SET "
+    "  recorder_id = COALESCE(excluded.recorder_id, observations.recorder_id), "
     "  session_id = excluded.session_id, "
     "  value = excluded.value, "
     "  end_ts = excluded.end_ts, "
     "  text_value = excluded.text_value, "
     "  ingested_at = excluded.ingested_at "
-    "WHERE excluded.session_id IS NOT observations.session_id "
+    "WHERE (excluded.recorder_id IS NOT NULL AND excluded.recorder_id IS NOT observations.recorder_id) "
+    "   OR excluded.session_id IS NOT observations.session_id "
     "   OR excluded.value IS NOT observations.value "
     "   OR excluded.end_ts IS NOT observations.end_ts "
     "   OR excluded.text_value IS NOT observations.text_value"
@@ -231,6 +233,12 @@ class AsyncStore:
         self._thread.start()
 
     # -- caller side -----------------------------------------------------
+
+    def device_change(self, action: str, **values) -> Future:
+        """Order durable user decisions and recording markers with sensor writes."""
+        future = Future()
+        self._ops.put(("device_change", action, values, future))
+        return future
 
     def insert_observations(self, source_id: int,
                             batch: Sequence[Observation]) -> None:
@@ -507,6 +515,22 @@ class AsyncStore:
                 self._refuse(op)
                 continue
 
+            if kind == "device_change":
+                from ticker.device_settings import apply_change
+                _, action, values, future = op
+                if not self._guarded(conn, self._commit_pending):
+                    self._complete_future(future, error=StorageFault("Pending writes failed"))
+                    continue
+                try:
+                    self._write(conn, lambda: apply_change(conn, self._sessions, action, values))
+                except Exception as exc:
+                    if _storage_error(exc):
+                        self._latch(exc)
+                    self._complete_future(future, error=exc)
+                else:
+                    self._complete_future(future, result=True)
+                continue
+
             if kind == "obs_batch":
                 _, source_id, batch, done = op
                 rejected_before = self._rejected
@@ -747,7 +771,7 @@ class AsyncStore:
         elif kind == "session_begin":
             if op[4] is not None:
                 op[4](False)
-        elif kind in ("sync_state", "backfill_done"):
+        elif kind in ("sync_state", "backfill_done", "device_change"):
             self._complete_future(op[-1], error=StorageFault(
                 self._fault or "storage is unavailable"))
         elif kind == "flush":
@@ -782,7 +806,7 @@ class AsyncStore:
                     source_id, metric_id, session_id,
                     iso_utc(obs.ts),
                     iso_utc(obs.end_ts) if obs.end_ts else None,
-                    float(obs.value), obs.text_value, obs.external_id, ingested,
+                    float(obs.value), obs.text_value, obs.external_id, ingested, obs.recorder_id,
                 ))
             except (TypeError, ValueError, AttributeError) as exc:
                 self._rejected += 1

@@ -15,6 +15,18 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous  = NORMAL;
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE activity_members (
+    session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    leader_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE device_preferences (
+    metric TEXT NOT NULL REFERENCES metrics(name) ON DELETE CASCADE,
+    context TEXT NOT NULL CHECK(context IN ('all', 'workout', 'daily')),
+    selection TEXT NOT NULL,
+    PRIMARY KEY (metric, context)
+) WITHOUT ROWID;
+
 CREATE TABLE devices (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     source_id   INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
@@ -44,7 +56,7 @@ CREATE TABLE observations (
     text_value   TEXT,                        -- categorical metrics ('deep', 'rem')
     external_id  TEXT    NOT NULL DEFAULT '', -- '' when the source has no stable id
     ingested_at  TEXT    NOT NULL
-);
+, recorder_id INTEGER REFERENCES devices(id) ON DELETE SET NULL);
 
 CREATE TABLE raw_payloads (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -54,6 +66,11 @@ CREATE TABLE raw_payloads (
     window_to   TEXT,
     fetched_at  TEXT NOT NULL,
     body        BLOB NOT NULL                 -- gzipped JSON
+);
+
+CREATE TABLE recorder_aliases (
+    device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+    physical_name TEXT NOT NULL CHECK(length(trim(physical_name)) BETWEEN 1 AND 80)
 );
 
 CREATE TABLE rollup_dirty (
@@ -85,6 +102,14 @@ CREATE TABLE "samples_v1" (
 );
 
 CREATE TABLE schema_version (    version     INTEGER NOT NULL,    applied_at  TEXT    NOT NULL);
+
+CREATE TABLE session_events (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('pause','resume','lap','recovered')),
+    elapsed_s INTEGER NOT NULL CHECK(elapsed_s >= 0)
+);
 
 CREATE TABLE sessions (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -135,13 +160,20 @@ CREATE TABLE writer_probe (
     at  TEXT NOT NULL
 );
 
+CREATE INDEX idx_activity_leader ON activity_members(leader_id);
+
 CREATE INDEX idx_obs_metric_ts ON observations (metric_id, ts);
 
 CREATE INDEX idx_obs_session   ON observations (session_id) WHERE session_id IS NOT NULL;
 
 CREATE INDEX idx_raw_source_time ON raw_payloads (source_id, fetched_at);
 
+CREATE INDEX idx_recorder_metric_ts ON observations(recorder_id, metric_id, ts)
+    WHERE recorder_id IS NOT NULL;
+
 CREATE INDEX idx_samples_v1_session ON samples_v1(session_id);
+
+CREATE INDEX idx_session_events ON session_events(session_id,id);
 
 CREATE TRIGGER observations_dirty_delete AFTER DELETE ON observations
 BEGIN

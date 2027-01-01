@@ -2,6 +2,7 @@
 The `ticker` command: the one way in.
 
     ticker                    start the native Ticker desktop app
+    ticker --demo             explore an offline virtual workout
     ticker --web              open the optional browser interface
     ticker --headless         start it without opening anything
     ticker mcp                MCP over stdio -- what an agent launches
@@ -95,8 +96,8 @@ def gui_main() -> int:
     `ticker-app` launcher. Output goes to a log beside the database, since
     there is nowhere else for it to go -- and in a windowed build printing
     to a missing console would raise instead."""
-    smoke = sys.argv[1:2] == ["--smoke-test"]
-    if not smoke and (getattr(sys, "frozen", False) or sys.stdout is None or sys.stderr is None):
+    temporary = sys.argv[1:2] in (["--smoke-test"], ["--demo"])
+    if not temporary and (getattr(sys, "frozen", False) or sys.stdout is None or sys.stderr is None):
         log_path = tconfig.DB_PATH.parent / "ticker.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         handler = logging.handlers.RotatingFileHandler(

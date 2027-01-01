@@ -12,6 +12,9 @@ import queue
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
@@ -101,6 +104,81 @@ def test_post_json_becomes_a_sample(source):
     assert len(samples) == 1
     assert samples[0]["hr"] == 142
     assert samples[0]["rr_intervals_ms"] == [812.5]
+
+
+def test_sender_changes_are_reported_even_for_identical_or_absent_names():
+    out = queue.Queue()
+    src = HTTPHRSource(out, host="127.0.0.1")
+    for index, name in enumerate(["Watch", "Watch", None]):
+        src.record_sample(90 + index, [], name, f"192.0.2.{index+1}")
+    messages = _drain(out)
+    assert [m["type"] for m in messages] == ["status", "sample"] * 3
+    assert [m["device_address"] for m in messages[::2]] == ["192.0.2.1", "192.0.2.2", "192.0.2.3"]
+    assert messages[4]["device_name"] is None
+
+
+def test_concurrent_http_senders_keep_status_and_reading_together(monkeypatch):
+    out = queue.Queue()
+    src = HTTPHRSource(out, host="127.0.0.1")
+    emit = src.emit_sample
+
+    def delayed(*args):
+        time.sleep(.001)  # Let the other request threads reach record_sample.
+        emit(*args)
+
+    monkeypatch.setattr(src, "emit_sample", delayed)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda n: src.record_sample(n, [], "Watch", f"http:{n}"), range(80, 100)))
+    messages = _drain(out)
+    assert len(messages) == 40
+    for status, sample in zip(messages[::2], messages[1::2]):
+        assert status["device_address"] == f"http:{sample['hr']}"
+
+
+def test_invalid_recorder_identity_cannot_fall_back_to_peer_ip(source):
+    src, out = source
+    for key in ([], " ", "", "x"*65, "bad/id", 3, None):
+        assert _call(src.url, {"hr": 120, "device_id": key})[0] == 400
+    assert _call(src.url + "?hr=110&device_id=")[0] == 400
+    assert not _samples(out)
+
+
+def test_two_watches_on_one_phone_never_mix_recordings(tmp_path):
+    from ticker.app.live import LiveMonitor
+    from ticker.db import store
+
+    path = tmp_path / "watches.sqlite3"
+    settings = SimpleNamespace(live_source="http", live_source_pinned=True, ble_address=None)
+    sources = []
+
+    def make_source(kind, out, address):
+        sources.append(HTTPHRSource(out, host="127.0.0.1", port=0))
+        return sources[-1]
+
+    with closing(store.connect(path)) as conn, closing(store.AsyncStore(path)) as writer:
+        with closing(LiveMonitor(settings, writer, db_path=path, make_source=make_source)) as monitor:
+            monitor.start()
+            url = sources[0].url
+            assert _call(url + "?hr=90&device=Watch&device_id=one")[0] == 200
+            monitor.start_session("First")
+            assert _call(url + "?hr=91&device=Watch&device_id=one")[0] == 200
+            assert _call(url, dict(hr=190, device="Watch", device_id="two"))[0] == 200
+            # A command on the same queue waits for both readings.
+            state = monitor.mark("lap")
+            assert state["status"] == "different_device" and state["session"]["n"] == 1
+            stopped = monitor.stop_session()
+            assert stopped["status"] == "connected" and not stopped["points"]
+            monitor.start_session("Second")
+            assert _call(url, dict(hr=110, device="Watch", device_id="two"))[0] == 200
+            monitor.stop_session()
+        assert writer.flush()
+        assert conn.execute("""
+            SELECT s.label, d.address, o.value FROM sessions s
+            JOIN devices d ON s.device_id=d.id
+            JOIN observations o ON o.session_id=s.id AND o.recorder_id=d.id
+            ORDER BY s.id""").fetchall() == [("First", "http:one", 91), ("Second", "http:two", 110)]
+        assert conn.execute("SELECT name FROM devices ORDER BY id").fetchall() == [
+            ("Watch (one)",), ("Watch (two)",)]
 
 
 def test_get_with_query_string_becomes_a_sample(source):

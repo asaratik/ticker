@@ -22,4 +22,9 @@
              prompt="@Strings.SettingDeviceNamePrompt">
         <settingConfig type="alphaNumeric" maxLength="32"/>
     </setting>
+
+    <setting propertyKey="@Properties.deviceId" title="@Strings.SettingDeviceId"
+             prompt="@Strings.SettingDeviceIdPrompt">
+        <settingConfig type="alphaNumeric" maxLength="64"/>
+    </setting>
 </settings>

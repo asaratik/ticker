@@ -8,6 +8,7 @@ are covered without a socket in test_api_routes.py.
 """
 
 import json
+import socket
 import urllib.error
 import urllib.request
 
@@ -87,6 +88,17 @@ def serving(db, writer):
 
 
 # -- binding rules -------------------------------------------------------
+
+def test_local_startup_does_not_need_reverse_dns(serving, monkeypatch):
+    def unavailable(*args):
+        pytest.fail("unexpected reverse DNS lookup")
+
+    monkeypatch.setattr(socket, "getfqdn", unavailable)
+    server = serving()
+    assert server.port > 0
+    assert server._httpd.server_port == server.port
+    assert server._httpd.server_name == "127.0.0.1"
+
 
 def test_loopback_needs_no_token():
     apiserver.check_bind("127.0.0.1", None, allow_remote=False)

@@ -6,4 +6,5 @@
     <property id="token" type="string"></property>
     <property id="intervalSec" type="number">2</property>
     <property id="deviceName" type="string">Garmin watch</property>
+    <property id="deviceId" type="string"></property>
 </properties>

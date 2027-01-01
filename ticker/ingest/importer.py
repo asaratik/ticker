@@ -102,7 +102,18 @@ def run_import(conn, writer, vendor: str, path: Path,
     if hasattr(connector, "on_session"):
         # Workouts in a file become sessions. Straight to the writer, which
         # applies work in order -- ahead of the readings that refer to them.
-        connector.on_session = lambda record: bounded.begin_session(source_id, record)
+        if vendor == "garmin":
+            known = {}
+
+            def register(serial):
+                if serial not in known:
+                    known[serial] = store.ensure_device(conn, source_id, f"fit:{serial}",
+                                                        f"FIT recorder · {str(serial)[-4:]}")
+                return known[serial]
+
+            connector.register_recorder = register
+        connector.on_session = lambda record: bounded.begin_session(
+            source_id, record, getattr(connector, "recorder_id", None))
     normalizer = Normalizer(bounded, source_id)
 
     started = time.monotonic()

@@ -30,7 +30,8 @@ LIVE_SOURCES = ("off", "ble", "http")
 # The Ask box defaults to Ollama on this machine, with no model chosen: the
 # page lists what that server has and asks.
 DEFAULT_LLM_URL = "http://127.0.0.1:11434"
-DEFAULTS: Dict[str, Any] = {"live_source": "off", "ble_address": "",
+DEFAULTS: Dict[str, Any] = {"device_views": {},
+                            "live_source": "off", "ble_address": "",
                             "llm_url": DEFAULT_LLM_URL, "llm_model": "",
                             "desktop_keep_running": False,
                             "desktop_appearance": "System"}
@@ -113,3 +114,8 @@ class Settings:
     def desktop_appearance(self) -> str:
         value = self._values.get("desktop_appearance")
         return value if value in ("System", "Light", "Dark") else "System"
+
+    @property
+    def device_views(self):
+        value = self._values.get("device_views")
+        return value if isinstance(value, dict) else {}

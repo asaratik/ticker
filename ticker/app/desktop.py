@@ -33,6 +33,7 @@ def main(argv=None):
         from ticker.app.main import run_main
         return run_main(argv)
     parser = argparse.ArgumentParser(description="Ticker native desktop app")
+    parser.add_argument("--demo", action="store_true", help="Temporary offline virtual workout")
     parser.add_argument("--db", type=Path, default=tconfig.DB_PATH)
     parser.add_argument("--host", default=tconfig.API_HOST)
     parser.add_argument("--port", type=int, default=tconfig.API_PORT)
@@ -40,6 +41,10 @@ def main(argv=None):
     parser.add_argument("--allow-remote", action="store_true", default=tconfig.API_ALLOW_REMOTE)
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
+    if args.demo:
+        if argv != ["--demo"]:
+            parser.error("--demo takes no other options")
+        args.host, args.port, args.allow_remote = "127.0.0.1", 0, False
     from ticker.api.server import RemoteBindRefused, check_bind
     try:
         check_bind(args.host, args.token, args.allow_remote)
@@ -51,13 +56,16 @@ def main(argv=None):
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication, QMessageBox
     from ticker.app.desktop_backend import Controller
-    from ticker.app.desktop_window import ICON_PATH, Window
+    from ticker.app.desktop_window import ICON_PATH
     from ticker.app.runtime import Runtime
     app = QApplication.instance() or QApplication([sys.argv[0]])
     app.setApplicationName("Ticker")
     app.setOrganizationName("Ticker")
     app.setWindowIcon(QIcon(str(ICON_PATH)))
     app.setQuitOnLastWindowClosed(False)
+    if args.demo:
+        from ticker.app.demo import DemoRuntime
+        return run_window(Controller(DemoRuntime), app)
     guard = Instance(args.db)
     try:
         if not guard.acquire():
@@ -79,9 +87,14 @@ def main(argv=None):
         return Runtime(args.db, host=args.host, port=args.port, token=args.token,
                        allow_remote=args.allow_remote, lock=guard.lock)
 
-    controller = Controller(factory)
-    window = Window(controller)
-    guard.server.newConnection.connect(lambda: guard.receive(window.activate))
+    return run_window(Controller(factory), app, guard)
+
+
+def run_window(controller, app, guard=None):
+    from ticker.app.desktop_window import Window
+    window = Window(controller, demo=guard is None)
+    if guard:
+        guard.server.newConnection.connect(lambda: guard.receive(window.activate))
     errors = []
     controller.error.connect(lambda name, text: errors.append(name)
                              if name in ("startup", "shutdown") else None)
@@ -93,7 +106,8 @@ def main(argv=None):
         # Worker.quit is connected directly; this also works after the GUI
         # event loop has ended. Never terminate a writer thread forcibly.
         controller.thread.wait()
-        guard.close()
+        if guard:
+            guard.close()
 
     app.aboutToQuit.connect(cleanup)
     try:
@@ -204,17 +218,25 @@ def smoke(result):
             pass
 
     with tempfile.TemporaryDirectory(prefix="ticker-native-smoke-") as directory:
-        controller = Controller(lambda: Runtime(Path(directory) / "ticker.sqlite3",
+        from ticker.simulator import replay
+        sample = replay(Path(directory) / "lab")
+        controller = Controller(lambda: Runtime(sample,
                                                host="127.0.0.1", port=0, builders={},
                                                make_source=lambda *args: NoHardware()))
         window = Window(controller)
         window.tray.hide()
         window.show()
 
-        def inspect(state):
-            if seen:
+        def inspect(name, payload):
+            # Wait for the actual chart. The first snapshot only queues the
+            # device list, which in turn queues the saved series selection.
+            if (name != "series" or seen or
+                    payload.get("selection") != window.series_selection()):
                 return
             try:
+                if (payload.get("mode") != "unified" or payload.get("fallback_count") != 10
+                        or len(window.trend.points) != 300):
+                    raise RuntimeError("Expected 300 plotted seconds with 10 from the watch")
                 for index in range(len(window.PAGES)):
                     # Inspect widgets without triggering model discovery or
                     # hardware scans. This must remain a network-free UI test.
@@ -226,12 +248,28 @@ def smoke(result):
                 errors.append(str(exc))
             window.request_quit(confirm=False)
 
-        controller.snapshot.connect(inspect)
+        def timed_out():
+            # Only code locations. Never include arguments, locals or data.
+            stacks = []
+            for frame in sys._current_frames().values():
+                stack = []
+                while frame:
+                    code = frame.f_code
+                    stack.append(f"{Path(code.co_filename).name}:{frame.f_lineno} {code.co_name}")
+                    frame = frame.f_back
+                stacks.append(" <- ".join(stack))
+            errors.append("Native smoke test timed out. Threads: " + " | ".join(stacks))
+            # Save before shutdown in case a blocked worker outlives the parent timeout.
+            Path(result).write_text(json.dumps({"ok": False, "error": "; ".join(errors)}),
+                                    encoding="utf-8")
+            window.request_quit(confirm=False)
+
+        controller.result.connect(inspect)
         controller.error.connect(lambda name, message: errors.append(name + ": " + message))
         controller.stopped.connect(app.quit)
         timeout = QTimer()
         timeout.setSingleShot(True)
-        timeout.timeout.connect(lambda: (errors.append("Native smoke test timed out"), window.request_quit(confirm=False)))
+        timeout.timeout.connect(timed_out)
         timeout.start(20000)
         controller.start()
         try:

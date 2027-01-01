@@ -101,6 +101,7 @@ class LiveMonitor:
         self._error: Optional[str] = None
         self._device_name: Optional[str] = None
         self._device_address: Optional[str] = None
+        self._pending_device = None
         self._bpm: Optional[int] = None
         self._points: Deque[Tuple[float, int]] = deque()
         self._session: Optional[Dict[str, Any]] = None
@@ -142,6 +143,14 @@ class LiveMonitor:
     def start_session(self, label: Optional[str] = None) -> dict:
         return self._call("start", label=(label or "").strip() or None)
 
+    def mark(self, kind: str) -> dict:
+        return self._call("mark", kind=kind)
+
+    @staticmethod
+    def _elapsed(session, now):
+        stop = session["pause_at"] if session["pause_at"] is not None else now
+        return max(0, int(stop - session["started"] - session["paused_s"]))
+
     def stop_session(self) -> dict:
         return self._call("stop")
 
@@ -153,7 +162,8 @@ class LiveMonitor:
                 s = self._session
                 session = {
                     "label": s["label"], "started": s["started_iso"],
-                    "elapsed_s": max(0, int(now - s["started"])), "n": s["n"],
+                    "elapsed_s": self._elapsed(s, now), "n": s["n"],
+                    "paused": s["pause_at"] is not None, "laps": s["laps"],
                     "avg": round(s["sum"] / s["n"]) if s["n"] else None,
                     "min": s["min"], "max": s["max"],
                 }
@@ -229,6 +239,7 @@ class LiveMonitor:
             self._status = "off" if kind == "off" else "starting"
             self._message = self._error = None
             self._device_name = self._device_address = None
+            self._pending_device = None
             self._bpm = None
             self._points.clear()
         if kind == "off":
@@ -264,7 +275,26 @@ class LiveMonitor:
         with self._lock:
             self._session = {"label": label, "started": self._clock(),
                              "started_iso": now_iso(), "n": 0, "sum": 0,
-                             "min": None, "max": None}
+                             "min": None, "max": None, "pause_at": None,
+                             "paused_s": 0, "laps": 0, "address": self._device_address}
+        return self.snapshot()
+
+    def _op_mark(self, kind):
+        s = self._session
+        if s is None or kind not in ("lap", "pause", "resume"):
+            raise LiveError("Choose an active recording")
+        if (s["pause_at"] is not None) != (kind == "resume"):
+            raise LiveError("Recording state changed. Check pause or resume.")
+        now = self._clock()
+        self._logger.marker(kind, self._elapsed(s, now))
+        with self._lock:
+            if kind == "pause":
+                s["pause_at"] = now
+            elif kind == "resume":
+                s["paused_s"] += max(0, now - s["pause_at"])
+                s["pause_at"] = None
+            else:
+                s["laps"] += 1
         return self.snapshot()
 
     def _op_stop(self) -> dict:
@@ -273,6 +303,10 @@ class LiveMonitor:
                 self._logger.end_session()
             with self._lock:
                 self._session = None
+            # The incoming source may only announce a connection once.
+            # After saving, follow it without replaying rejected readings.
+            if self._pending_device is not None:
+                self._handle(self._pending_device)
         return self.snapshot()
 
     def _teardown(self) -> None:
@@ -299,15 +333,28 @@ class LiveMonitor:
         if kind == "status":
             status = message.get("status") or self._status
             with self._lock:
+                self._pending_device = None
+                if (status == "connected" and self._session is not None
+                        and self._session["address"] != message.get("device_address")):
+                    self._pending_device = message
+                    self._status = "different_device"
+                    self._error = "Recorder changed. Reconnect the original or stop and save."
+                    self._bpm = None
+                    return
                 self._status = status
                 self._message = message.get("message")
                 if status == "connected":
+                    if self._device_address != message.get("device_address"):
+                        self._points.clear()
+                        self._bpm = None
                     self._device_name = message.get("device_name")
                     self._device_address = message.get("device_address")
                     self._error = None
                 else:
                     self._bpm = None
         elif kind == "sample":
+            if self._status != "connected":
+                return
             hr = int(message["hr"])
             now = self._clock()
             with self._lock:
@@ -315,12 +362,13 @@ class LiveMonitor:
                 self._points.append((now, hr))
                 self._prune_locked(now)
                 s = self._session
-                if s is not None:
+                recording = s is not None and s["pause_at"] is None
+                if recording:
                     s["n"] += 1
                     s["sum"] += hr
                     s["min"] = hr if s["min"] is None else min(s["min"], hr)
                     s["max"] = hr if s["max"] is None else max(s["max"], hr)
-            if self._session is not None and self._logger is not None:
+            if recording and self._logger is not None:
                 self._logger.log_sample(message)
         elif kind == "error":
             with self._lock:

@@ -272,3 +272,34 @@ def test_closing_ends_the_running_session(make, db):
     assert writer.flush()
     assert count(path, "SELECT COUNT(*) FROM sessions WHERE label = 'closing' "
                        "AND end_ts IS NOT NULL") == 1
+
+
+def test_live_markers_survive_reconnect_and_skip_paused_samples(make, db):
+    now = [1000.]
+    env = make(clock=lambda: now[0])
+    source = connected(env)
+    env.monitor.start_session("run")
+    source.sample(101)
+    now[0] += 5
+    assert env.monitor.mark("lap")["session"]["laps"] == 1
+    assert env.monitor.mark("pause")["session"]["paused"]
+    source.sample(201)
+    now[0] += 40
+    assert env.monitor.snapshot()["session"]["elapsed_s"] == 5
+    with pytest.raises(LiveError):
+        env.monitor.mark("lap")
+    env.monitor.mark("resume")
+    source.status("disconnected")
+    source.status("connected", name="Another", address="XX")
+    source.sample(200)
+    wait_for(lambda: env.monitor.snapshot()["status"] == "different_device")
+    source.status("connected", name="H10", address="AA:BB")
+    source.sample(103)
+    now[0] += 1
+    wait_for(lambda: env.monitor.snapshot()["session"]["n"] == 2)
+    assert env.monitor.snapshot()["session"]["avg"] == 102
+    env.monitor.stop_session()
+    path, writer = db
+    assert writer.flush()
+    assert count(path, "SELECT COUNT(*) FROM session_events") == 3
+    assert count(path, "SELECT COUNT(*) FROM observations WHERE recorder_id IS NOT NULL") == 2

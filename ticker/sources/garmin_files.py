@@ -27,6 +27,7 @@ up as a loud line in the import summary, not a quietly empty import.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 import struct
@@ -222,6 +223,11 @@ class GarminFiles:
             self.skipped["unreadable FIT files"] += 1
             return
         key = self._file_key(messages, data)
+        # FILE_ID identifies the recorder, never an attached HR sensor.
+        serial = next((m.fields.get(_FILE_SERIAL) for m in messages if m.num == fit.FILE_ID), None)
+        register = getattr(self, "register_recorder", None)
+        self.recorder_id = (register(serial) if register and isinstance(serial, int)
+                            and 0 < serial < 0xffffffff else None)
         sessions = self._sessions(messages, key)
         for record, _start, _end in sessions:
             if self.on_session is not None:
@@ -231,7 +237,7 @@ class GarminFiles:
         count = 0
         for observation in self._fit_observations(messages, key, sessions):
             count += 1
-            yield observation
+            yield replace(observation, recorder_id=self.recorder_id) if self.recorder_id else observation
         if not count and not sessions:
             self.empty.append(name.rsplit("/", 1)[-1])
 

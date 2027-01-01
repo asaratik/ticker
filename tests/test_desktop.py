@@ -473,3 +473,148 @@ def test_native_recording_flows_into_real_history(qt_app, tmp_path, monkeypatch)
         qt_app.processEvents()
     # The worker and all readers have released the file, including on Windows.
     path.unlink()
+
+
+def test_read_commands_do_not_trigger_snapshots(data, qt_app):
+    worker = Worker(None)
+    worker.reader = data[2]
+    worker.runtime = Mock()
+    worker.refresh = Mock()
+    errors = []
+    worker.error.connect(lambda name, message: errors.append(message))
+    worker.command("sessions", {})
+    worker.command("sources", {"metric": "heart_rate_bpm"})
+    assert not errors
+    worker.refresh.assert_not_called()
+
+
+def test_device_controls_with_production_writer(window, tmp_path):
+    from ticker.simulator import simulate
+
+    win, controller = window
+    path = simulate(tmp_path / "demo")
+    worker = Worker(None)
+    worker.reader = Reader(path)
+    try:
+        state = worker.reader.tools.call("get_overview", {})
+        state["latest"] = worker.reader.latest(adaptive=True)
+        controller.snapshot.emit(state)
+        assert win.summary_labels[0][0].parentWidget().title() == "Heart rate"
+        request, args = controller.calls[-1]
+        assert request == "sources"
+        controller.result.emit(request, worker.dispatch(request, args))
+        win.range.setCurrentIndex(1)
+        win.mode.setCurrentText("Compare")
+        request, args = controller.calls[-1]
+        assert request == "series"
+        controller.result.emit(request, worker.dispatch(request, args))
+        assert "290 paired" in win.explanation.text()
+        assert len(win.trend.comparison) == 300
+        assert not win.grab().isNull()
+        win.mode.setCurrentText("Unified")
+        request, args = controller.calls[-1]
+        controller.error.emit("sync", "Sign in again")
+        controller.result.emit(request, worker.dispatch(request, args))
+        assert "Sign in again" in win.notice.text()
+        assert "10 of 300" in win.explanation.text()
+        assert not win.trend.comparison
+        win.save_view.click()
+        assert controller.calls[-1][1]["selection"]["view"] == "unified"
+        win.metric_combo.setCurrentText("Steps")
+        request, args = controller.calls[-1]
+        controller.result.emit(request, worker.dispatch(request, args))
+        assert win.mode.currentText() == "By source"
+        win.mode.setCurrentText("Unified")
+        win.context.setCurrentText("Outside workouts")
+        request, args = controller.calls[-1]
+        controller.result.emit(request, worker.dispatch(request, args))
+        assert win.explanation.text() == "No readings in this view"
+        win.context.setCurrentText("All readings")
+        win.metric_combo.setCurrentText("Heart rate")
+        request, args = controller.calls[-1]
+        controller.result.emit(request, worker.dispatch(request, args))
+        assert win.mode.currentText() == "Unified"
+    finally:
+        worker.reader.close()
+
+
+def test_source_list_updates_even_when_metric_names_do_not_change(window):
+    _, controller = window
+    state = {"metrics": [{"metric": "heart_rate_bpm"}], "sources": []}
+    controller.snapshot.emit(state)
+    controller.calls.clear()
+    controller.snapshot.emit(state)
+    assert not controller.calls
+    state["sources"] = [{"id": 1, "name": "Strap", "type": "live device", "vendor": "ble"}]
+    controller.snapshot.emit(state)
+    assert controller.calls == [("sources", {"metric": "heart_rate_bpm"})]
+
+
+def test_history_invalidates_export_during_selection_change(window):
+    win, controller = window
+    win.nav.setCurrentIndex(2)
+    rows = [[i, "workout", "Run", str(i), None, "2026-01-01T12:00:00Z",
+             "2026-01-01T12:05:00Z", 5, 1] for i in (1, 2)]
+    controller.result.emit("sessions", {"rows": rows})
+    first = {"session": dict(id=1, label="First", source="Watch", start=rows[0][5],
+                             end=rows[0][6], duration_min=5),
+             "heart_rate": {"rows": [[rows[0][5], 85]]}}
+    controller.result.emit("session", first)
+    assert win.export_button.isEnabled()
+    win.history.selectRow(1)
+    assert win.group_action.isVisible()
+    controller.result.emit("session", first)
+    assert not win.export_button.isEnabled() and not win.session_chart.points
+    controller.error.emit("session", "Read failed")
+    assert "First" not in win.history_detail.text()
+    controller.result.emit("sessions", {"rows": []})
+    assert win._selected_session is None
+
+
+def test_offline_demo_runs_through_real_controls_without_personal_database(qt_app, tmp_path, monkeypatch):
+    from ticker.app.demo import DemoRuntime
+
+    monkeypatch.setenv("HRM_SOURCE", "http")
+    monkeypatch.setenv("HRM_DEVICE_ADDRESS", "private-address")
+    monkeypatch.setattr(cli.tconfig, "DB_PATH", tmp_path / "untouched" / "ticker.sqlite3")
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: False)
+    controller = Controller(DemoRuntime)
+    errors = []
+    controller.error.connect(lambda name, message: errors.append((name, message)))
+    win = Window(controller, demo=True)
+    win.show()
+    controller.start()
+    try:
+        wait_for(lambda: len(win.trend.points) == 300, timeout=15)
+        assert "10 of 300" in win.explanation.text()
+        path = Path(win.state["app"]["db"])
+        assert path.exists()
+        assert not win.nav.isTabVisible(3) and not win.nav.isTabVisible(4)
+        assert win.live_state["device"] == "Virtual strap"
+        win.mode.setCurrentText("Compare")
+        wait_for(lambda: "290 paired" in win.explanation.text())
+        win.nav.setCurrentIndex(1)
+        win.record_button.click()
+        wait_for(lambda: bool(win.live_state.get("session")))
+        win.pause.click()
+        wait_for(lambda: win.live_state["session"]["paused"])
+        win.pause.click()
+        wait_for(lambda: not win.live_state["session"]["paused"])
+        win.lap.click()
+        wait_for(lambda: win.live_state["session"]["laps"] == 1)
+        win.record_button.click()
+        wait_for(lambda: not win.live_state["session"])
+        win.nav.setCurrentIndex(2)
+        wait_for(lambda: win.history.rowCount() == 3)
+        assert not errors
+    finally:
+        win.poll.stop()
+        controller.shutdown()
+        wait_for(lambda: not controller.thread.isRunning(), timeout=15)
+        win._closing = True
+        win.tray.hide()
+        win.close()
+        win.deleteLater()
+        qt_app.processEvents()
+    assert not path.parent.exists()
+    assert not (tmp_path / "untouched").exists()

@@ -53,9 +53,17 @@ Set in Garmin Connect Mobile: **Connect IQ Apps → Ticker Bridge → Settings**
 | Setting | What to put in it |
 |---|---|
 | Ticker URL | The URL Ticker prints on its status line, e.g. `http://192.168.1.10:8476/hr` |
-| Shared token | Only if you set `HRM_HTTP_TOKEN` on the PC; leave empty otherwise |
+| Shared token | Use the pairing token shown by Ticker or the value configured in `HRM_HTTP_TOKEN` |
 | Seconds between sends | `2` is a good default; `1` matches a chest strap's rate and costs more battery |
 | Name to report | Recorded against the session in Ticker's database |
+| Recorder ID | Choose a distinct, stable ID for each watch, e.g. `watch1`. Leave blank for legacy IP-based recording. |
+
+Two watches that use one phone can share its IP. Set a unique Recorder ID
+on **each** watch to keep their sessions separate. This ID travels as
+`device_id` with every reading. Use 1–64 ASCII letters, digits, dots, hyphens
+or underscores. The ID is a label and anyone with the pairing token can
+send it. Avoid personal details. Changing the ID starts a new recorder
+history. Old readings retain their original recorder.
 
 ## What the watch screen shows
 
@@ -65,7 +73,7 @@ Current bpm in the middle, and above it the state of the last push:
 |---|---|
 | `Connecting…` (yellow) | No response yet — nothing has been sent, or the first one is in flight |
 | `Sent 47` (green) | 47 readings accepted |
-| `Token rejected` (red) | The token doesn't match `HRM_HTTP_TOKEN` |
+| `Token rejected` (red) | Check the current pairing token in Ticker or `HRM_HTTP_TOKEN` |
 | `Error -104` (red) | Connect IQ's own code: no phone or no network |
 | `Error -403` (red) | The watch refused the URL, usually the HTTPS rule |
 | `Error 404` (red) | Reached a server, wrong path — the URL must end in `/hr` |

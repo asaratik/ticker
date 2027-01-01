@@ -17,6 +17,7 @@ failures are recorded and reported, never raised at the caller.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import itertools
 import traceback
 from pathlib import Path
@@ -25,7 +26,7 @@ from typing import Optional
 from ticker import config as tconfig
 from ticker.db import store as ticker_store
 from ticker.ingest.normalizer import Normalizer
-from ticker.model import SessionRecord, now_utc
+from ticker.model import SessionRecord, now_utc, iso_utc
 from ticker.sources.hr_messages import observations_from_sample
 
 
@@ -34,10 +35,11 @@ class SessionLogger:
 
     def __init__(self, vendor: str, db_path: Optional[Path] = None,
                  error_queue=None, display_name: Optional[str] = None,
-                 store=None):
+                 store=None, clock=now_utc):
         """`store` is a writer to share instead of opening one -- the
         runtime's, so the whole process commits through one thread. A shared
         store belongs to whoever made it and is not closed here."""
+        self._clock = clock
         self.vendor = vendor
         self.db_path = Path(db_path) if db_path else tconfig.DB_PATH
         self.display_name = display_name or tconfig.source_display_name(vendor)
@@ -97,9 +99,11 @@ class SessionLogger:
         try:
             device_id = ticker_store.ensure_device(
                 self.db, self.source_id, device_address, device_name)
+            self.recorder_id = device_id
+            self.normalizer = Normalizer(self.store, self.source_id)
             self.store.begin_session(
                 self.source_id,
-                SessionRecord(key=self.session_key, start_ts=now_utc(),
+                SessionRecord(key=self.session_key, start_ts=self._clock(),
                               kind="manual", label=label),
                 device_id=device_id)
         except Exception as exc:
@@ -118,8 +122,12 @@ class SessionLogger:
         if not self.available or self.session_key is None:
             return
         try:
-            self.normalizer.feed(
-                observations_from_sample(message, session_key=self.session_key))
+            readings = observations_from_sample(message, session_key=self.session_key)
+            if self.recorder_id:
+                readings = [replace(row, recorder_id=self.recorder_id,
+                                    external_id=f"live:{self.recorder_id}:{row.external_id}")
+                            for row in readings]
+            self.normalizer.feed(readings)
             # Flushed on arrival rather than held for a full batch: at 1 Hz a
             # 1000-row batch would be minutes of latency. The store's
             # coalescing window is what actually batches these writes.
@@ -127,6 +135,13 @@ class SessionLogger:
         except Exception as exc:
             traceback.print_exc()
             self._report("Dropped a reading - {}".format(exc))
+
+    def marker(self, kind, elapsed):
+        self.normalizer.flush()
+        self.store.device_change("marker", source=self.source_id, key=self.session_key,
+                                 kind=kind, elapsed=elapsed, ts=iso_utc(self._clock())).result(timeout=8)
+        if kind == "resume":
+            self.normalizer = Normalizer(self.store, self.source_id)
 
     def end_session(self) -> None:
         if not self.available or self.session_key is None:
@@ -137,7 +152,7 @@ class SessionLogger:
             # partial batch has to be enqueued before the session closes for
             # those observations to land inside it.
             self.normalizer.flush()
-            self.store.end_session(self.source_id, self.session_key, now_utc())
+            self.store.end_session(self.source_id, self.session_key, self._clock())
             # End of a session is the natural moment to bring the daily
             # rollups up to date: it runs on the writer thread, and only over
             # the days this session actually touched.

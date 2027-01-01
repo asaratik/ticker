@@ -19,7 +19,7 @@ jobs:
           - os: windows-2022
             artifact: Ticker-windows-x86_64
             path: dist/Ticker
-          - os: macos-14
+          - os: macos-15
             artifact: Ticker-macos-arm64
             path: dist/Ticker.zip
           - os: ubuntu-22.04
