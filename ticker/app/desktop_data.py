@@ -48,7 +48,7 @@ class Reader:
     def close(self):
         self.db.close()
 
-    def latest(self):
+    def latest(self, adaptive=False):
         """One most recent observation per summary metric, with provenance.
 
         A latest observation is not necessarily today's observation. The
@@ -56,18 +56,25 @@ class Reader:
         """
         rows = []
         with self.db.session() as conn:
-            for name in ("resting_heart_rate_bpm", "hrv_rmssd_ms", "sleep_duration_s"):
+            names = ["resting_heart_rate_bpm", "hrv_rmssd_ms", "sleep_duration_s"]
+            if adaptive:
+                names += ["heart_rate_bpm", "weight_kg", "spo2_pct", "steps"]
+            for name in names:
                 row = conn.execute(
                     "SELECT o.value, o.ts, s.display_name, m.unit FROM observations o "
                     "JOIN metrics m ON m.id = o.metric_id "
                     "JOIN sources s ON s.id = o.source_id "
                     "WHERE m.name = ? AND o.value IS NOT NULL "
                     "ORDER BY o.ts DESC, o.id DESC LIMIT 1", (name,)).fetchone()
+                if adaptive and not row:
+                    continue
                 rows.append({"metric": name, "label": metric_label(name),
                              "value": row[0] if row else None,
                              "timestamp": row[1] if row else None,
                              "source": row[2] if row else None,
                              "unit": row[3] if row else None})
+                if len(rows) == 3:
+                    break
         return rows
 
     def sources(self, metric):
@@ -78,14 +85,14 @@ class Reader:
                 "JOIN metrics m ON m.id = o.metric_id "
                 "WHERE m.name = ? ORDER BY s.id", (metric,))]
 
-    def series(self, metric, source_id, days=1):
-        if source_id is None:
+    def series(self, metric, source_id, days=1, **view):
+        if source_id is None and not view:
             return {"rows": [], "unit": "", "source": "Choose a source"}
         end = now_utc()
         start = end.astimezone(self.tools.zone).replace(
             hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
         return self.tools.call("get_timeseries", {
-            "metric": metric, "source_id": source_id, "start": iso_utc(start),
+            "metric": metric, **(view or {"source_id": source_id}), "start": iso_utc(start),
             "end": iso_utc(end), "max_points": 300})
 
     def sessions(self):

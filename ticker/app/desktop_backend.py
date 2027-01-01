@@ -50,7 +50,8 @@ class Worker(QObject):
             self.live.emit(self.runtime.live.snapshot())
             if self.ticks % 5 == 0:
                 state = self.runtime.state()
-                state["latest"] = self.reader.latest()
+                state["latest"] = self.reader.latest(adaptive=True)
+                state["device_views"] = self.runtime.settings.device_views
                 state["desktop"] = {
                     "keep_running": self.runtime.settings.desktop_keep_running,
                     "appearance": self.runtime.settings.desktop_appearance}
@@ -69,8 +70,10 @@ class Worker(QObject):
         try:
             answer = self.dispatch(name, args)
             self.result.emit(name, answer)
-            self.ticks = 0
-            self.refresh()
+            if name in {"start", "stop", "live_source", "settings", "sync", "disconnect",
+                        "oura", "fitbit", "garmin", "garmin_code", "import"}:
+                self.ticks = 0
+                self.refresh()
         except Exception as exc:
             # Never log command arguments: sign-in payloads contain secrets.
             self.error.emit(name, str(exc))
@@ -78,7 +81,10 @@ class Worker(QObject):
     def dispatch(self, name, args):
         rt = self.runtime
         if name == "sources":
-            return {"metric": args["metric"], "sources": self.reader.sources(args["metric"])}
+            metric = args["metric"]
+            return {"metric": metric, "sources": self.reader.sources(metric),
+                    "devices": self.reader.tools.call("get_timeseries", {
+                        "metric": metric, "view": "devices"})["devices"]}
         if name == "series":
             return dict(self.reader.series(**args), selection=dict(args))
         if name == "sessions":
@@ -132,6 +138,21 @@ class Worker(QObject):
             if not rt.writer.flush(timeout=15):
                 raise ValueError("Pending database writes could not be saved. Try again.")
             return str(create(rt.db_path, destination))
+        if name == "export" and args.get("raw"):
+            with self.reader.db.session() as conn:
+                rows = conn.execute(
+                    "SELECT o.ts,o.value FROM observations o JOIN metrics m ON m.id=o.metric_id "
+                    "WHERE o.session_id=? AND m.name='heart_rate_bpm' ORDER BY o.ts,o.id",
+                    (args["session_id"],))
+                first = rows.fetchone()
+                if first is None:
+                    raise ValueError("No attached heart-rate readings. Try the source trace.")
+                with Path(args["path"]).open("x", newline="", encoding="utf-8") as output:
+                    writer = csv.writer(output)
+                    writer.writerow(["time_utc", "heart_rate_bpm"])
+                    writer.writerow(first)
+                    writer.writerows(rows)
+            return {"path": args["path"], "bucket": "raw"}
         if name == "export":
             detail = self.reader.session(args["session_id"])
             trace = detail.get("heart_rate", {})

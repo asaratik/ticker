@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ticker import config as tconfig
+from ticker import config as tconfig, devices
 from ticker.db import queries
 from ticker.mcp import sleep as sleeplib
 from ticker.mcp.readonly import DatabaseUnavailable, QueryTimeout
@@ -192,6 +192,10 @@ SPECS = (
                            "maximum": MAX_POINTS_LIMIT,
                            "description": "Most points to return. Default "
                                           "{}.".format(MAX_POINTS_DEFAULT)},
+            "view": {"type": "string", "enum": ["devices", "device", "unified", "compare"],
+                     "description": "List devices first. Unified prefers primary then secondary per HR second or whole local step day. Compare uses same alignment. Recorder may relay the same sensor."},
+            "primary": {"type": "string", "description": "Recorder key from devices."},
+            "secondary": {"type": "string", "description": "Second key for unified or compare."},
             "source_id": _SOURCE_ID,
         },
         ("metric",)),
@@ -297,7 +301,7 @@ COMPACT_TOOLS = {
                          "a date range, with typical, lowest and highest day.",
     "get_sleep": "Sleep per night: bedtime, wake, minutes asleep, stages, "
                  "efficiency, heart rate while asleep.",
-    "get_timeseries": "Readings of one metric through a time window, bucketed.",
+    "get_timeseries": "Readings by time. Use view devices for recorder keys, then primary and secondary to compare or unify HR seconds or step days.",
     "list_sessions": "Workouts, recordings and sleeps in a time window, newest first.",
     "get_session": "One session in detail, by its id from list_sessions.",
 }
@@ -883,6 +887,17 @@ class Tools:
         max_points = _int(args, "max_points", self.default_points, 10,
                           MAX_POINTS_LIMIT)
         source_id = self._source_arg(conn, args)
+        mode = _str(args, "view")
+        if mode or "primary" in args or "secondary" in args:
+            if source_id is not None or "bucket" in args:
+                raise ToolError("Device views use recorder keys and automatic sampling")
+            if mode == "devices":
+                return {"devices": devices.streams(conn, metric["name"])}
+            try:
+                return devices.view(conn, metric["name"], since, until, self.zone, mode,
+                                    args.get("primary"), args.get("secondary"), max_points)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
         out: Dict[str, Any] = {
             "metric": metric["name"], "unit": metric["unit"],
             "kind": metric["kind"], "from": self._local(since),
