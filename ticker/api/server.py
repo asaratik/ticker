@@ -66,6 +66,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
@@ -354,7 +355,10 @@ class _BoundedServer(ThreadingHTTPServer):
 
     def server_bind(self):
         self._slots = threading.BoundedSemaphore(MAX_REQUEST_THREADS)
-        super().server_bind()
+        # HTTPServer calls getfqdn() on the bound IP. Nothing in Ticker
+        # uses a canonical hostname, and reverse DNS can stall offline startup.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):

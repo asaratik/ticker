@@ -24,6 +24,20 @@ ROOT = Path(__file__).resolve().parent.parent
 SPEC = ROOT / "packaging" / "ticker.spec"
 
 
+@pytest.mark.parametrize("code", [0, 1, None])
+def test_packaged_smoke_surfaces_app_diagnostic(monkeypatch, code):
+    def run(args, timeout):
+        Path(args[-1]).write_text('{"ok": false, "error": "chart failed"}', encoding="utf-8")
+        if code is None:
+            raise build.subprocess.TimeoutExpired(args, timeout)
+        return build.subprocess.CompletedProcess(args, code)
+
+    monkeypatch.setattr(build, "packaged_executable", lambda: SPEC)
+    monkeypatch.setattr(build.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="chart failed"):
+        build.smoke_packaged()
+
+
 # -- checksums -----------------------------------------------------------
 
 def test_sha256sums_matches_the_sha256sum_c_format(tmp_path):

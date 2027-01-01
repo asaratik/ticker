@@ -227,10 +227,16 @@ def smoke(result):
         window.tray.hide()
         window.show()
 
-        def inspect(state):
-            if seen:
+        def inspect(name, payload):
+            # Wait for the actual chart. The first snapshot only queues the
+            # device list, which in turn queues the saved series selection.
+            if (name != "series" or seen or
+                    payload.get("selection") != window.series_selection()):
                 return
             try:
+                if (payload.get("mode") != "unified" or payload.get("fallback_count") != 10
+                        or len(window.trend.points) != 300):
+                    raise RuntimeError("Expected 300 plotted seconds with 10 from the watch")
                 for index in range(len(window.PAGES)):
                     # Inspect widgets without triggering model discovery or
                     # hardware scans. This must remain a network-free UI test.
@@ -242,12 +248,28 @@ def smoke(result):
                 errors.append(str(exc))
             window.request_quit(confirm=False)
 
-        controller.snapshot.connect(inspect)
+        def timed_out():
+            # Only code locations. Never include arguments, locals or data.
+            stacks = []
+            for frame in sys._current_frames().values():
+                stack = []
+                while frame:
+                    code = frame.f_code
+                    stack.append(f"{Path(code.co_filename).name}:{frame.f_lineno} {code.co_name}")
+                    frame = frame.f_back
+                stacks.append(" <- ".join(stack))
+            errors.append("Native smoke test timed out. Threads: " + " | ".join(stacks))
+            # Save before shutdown in case a blocked worker outlives the parent timeout.
+            Path(result).write_text(json.dumps({"ok": False, "error": "; ".join(errors)}),
+                                    encoding="utf-8")
+            window.request_quit(confirm=False)
+
+        controller.result.connect(inspect)
         controller.error.connect(lambda name, message: errors.append(name + ": " + message))
         controller.stopped.connect(app.quit)
         timeout = QTimer()
         timeout.setSingleShot(True)
-        timeout.timeout.connect(lambda: (errors.append("Native smoke test timed out"), window.request_quit(confirm=False)))
+        timeout.timeout.connect(timed_out)
         timeout.start(20000)
         controller.start()
         try:
