@@ -563,3 +563,52 @@ def test_history_invalidates_export_during_selection_change(window):
     assert "First" not in win.history_detail.text()
     controller.result.emit("sessions", {"rows": []})
     assert win._selected_session is None
+
+
+def test_offline_demo_runs_through_real_controls_without_personal_database(qt_app, tmp_path, monkeypatch):
+    from ticker.app.demo import DemoRuntime
+
+    monkeypatch.setenv("HRM_SOURCE", "http")
+    monkeypatch.setenv("HRM_DEVICE_ADDRESS", "private-address")
+    monkeypatch.setattr(cli.tconfig, "DB_PATH", tmp_path / "untouched" / "ticker.sqlite3")
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: False)
+    controller = Controller(DemoRuntime)
+    errors = []
+    controller.error.connect(lambda name, message: errors.append((name, message)))
+    win = Window(controller, demo=True)
+    win.show()
+    controller.start()
+    try:
+        wait_for(lambda: len(win.trend.points) == 300, timeout=15)
+        assert "10 of 300" in win.explanation.text()
+        path = Path(win.state["app"]["db"])
+        assert path.exists()
+        assert not win.nav.isTabVisible(3) and not win.nav.isTabVisible(4)
+        assert win.live_state["device"] == "Virtual strap"
+        win.mode.setCurrentText("Compare")
+        wait_for(lambda: "290 paired" in win.explanation.text())
+        win.nav.setCurrentIndex(1)
+        win.record_button.click()
+        wait_for(lambda: bool(win.live_state.get("session")))
+        win.pause.click()
+        wait_for(lambda: win.live_state["session"]["paused"])
+        win.pause.click()
+        wait_for(lambda: not win.live_state["session"]["paused"])
+        win.lap.click()
+        wait_for(lambda: win.live_state["session"]["laps"] == 1)
+        win.record_button.click()
+        wait_for(lambda: not win.live_state["session"])
+        win.nav.setCurrentIndex(2)
+        wait_for(lambda: win.history.rowCount() == 3)
+        assert not errors
+    finally:
+        win.poll.stop()
+        controller.shutdown()
+        wait_for(lambda: not controller.thread.isRunning(), timeout=15)
+        win._closing = True
+        win.tray.hide()
+        win.close()
+        win.deleteLater()
+        qt_app.processEvents()
+    assert not path.parent.exists()
+    assert not (tmp_path / "untouched").exists()

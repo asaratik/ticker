@@ -15,6 +15,15 @@ after late workouts?"* from your real numbers.
 
 Windows, macOS 13+, Linux. No Ticker account, no Ticker cloud.
 
+## Try a virtual workout
+
+Run `ticker --demo` or choose **File → Explore sample workout**. The offline
+demo uses a temporary database, a virtual live strap, a watch FIT file and
+mock cloud readings. Try **Compare** to see the watch's simulated delay.
+Switch to **Unified** to see the watch fill a ten-second gap. Closing the
+demo clears its temporary recordings. See [Device lab](docs/device-lab.md)
+for the replay command, data rules and tests.
+
 ## Getting started
 
 ```

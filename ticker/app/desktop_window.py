@@ -64,8 +64,9 @@ def table(headers):
 class Window(QMainWindow):
     PAGES = ("Overview", "Live recording", "History", "Connections", "Ask", "Settings")
 
-    def __init__(self, controller):
+    def __init__(self, controller, demo=False):
         super().__init__()
+        self.demo = demo
         self.controller = controller
         self.state = {}
         self.live_state = {}
@@ -86,7 +87,7 @@ class Window(QMainWindow):
         self._ask_config = {}
         self._device_dialog = None
         self._device_combo = None
-        self.setWindowTitle("Ticker")
+        self.setWindowTitle("Ticker · Offline demo" if demo else "Ticker")
         self.resize(1050, 800)
         self.setMinimumSize(720, 520)
         self.setWindowIcon(QIcon(str(ICON_PATH)))
@@ -110,6 +111,10 @@ class Window(QMainWindow):
         for name in self.PAGES:
             self.nav.addTab(name)
         layout.addWidget(self.nav)
+        if demo:
+            for index in (3, 4, 5):
+                self.nav.setTabVisible(index, False)
+            layout.addWidget(label("Offline demo · Virtual sensor and sample data. Closing this window clears the demo."))
         self.notice = label("Starting Ticker…")
         self.notice.setAccessibleName("Application status")
         layout.addWidget(self.notice)
@@ -152,8 +157,10 @@ class Window(QMainWindow):
         import_action = QAction("Import health data…", self)
         import_action.setShortcut(QKeySequence.StandardKey.Open)
         import_action.triggered.connect(self.import_file)
-        file_menu.addAction(import_action)
-        file_menu.addAction("Back up data…", self.backup)
+        if not self.demo:
+            file_menu.addAction(import_action)
+            file_menu.addAction("Explore sample workout", self.open_demo)
+            file_menu.addAction("Back up data…", self.backup)
         file_menu.addSeparator()
         quit_action = QAction("Quit Ticker", self)
         quit_action.setShortcut(QKeySequence.StandardKey.Quit)
@@ -162,6 +169,8 @@ class Window(QMainWindow):
         file_menu.addAction(quit_action)
         view_menu = self.menuBar().addMenu("&View")
         for i, name in enumerate(self.PAGES):
+            if self.demo and i > 2:
+                continue
             action = QAction(name, self)
             action.setShortcut(QKeySequence("Ctrl+{}".format(i + 1)))
             action.triggered.connect(lambda checked=False, index=i: self.nav.setCurrentIndex(index))
@@ -169,7 +178,8 @@ class Window(QMainWindow):
                 action.setMenuRole(QAction.MenuRole.PreferencesRole)
             view_menu.addAction(action)
         help_menu = self.menuBar().addMenu("&Help")
-        help_menu.addAction("Check for updates", lambda: self.submit("update"))
+        if not self.demo:
+            help_menu.addAction("Check for updates", lambda: self.submit("update"))
         about = QAction("About Ticker", self)
         about.setMenuRole(QAction.MenuRole.AboutRole)
         about.triggered.connect(lambda: QMessageBox.about(
@@ -178,18 +188,28 @@ class Window(QMainWindow):
             "https://www.qt.io/licensing/open-source-lgpl-obligations"))
         help_menu.addAction(about)
 
+    def open_demo(self):
+        import sys
+        from PySide6.QtCore import QProcess
+        argv = [] if getattr(sys, "frozen", False) else ["-m", "ticker.app.main"]
+        started, _ = QProcess.startDetached(sys.executable, [*argv, "--demo"])
+        if not started:
+            self.notice.setText("Could not launch the demo. Try ticker --demo from a terminal.")
+
     def title(self, body, title, subtitle):
         body.addWidget(label(title, 21))
         body.addWidget(label(subtitle))
 
     def overview_page(self, body):
-        self.title(body, "Overview", "Your latest available measurements, with their sources and dates.")
+        self.title(body, "Overview", "Latest individual readings · Choose how to combine them in Trends.")
         self.welcome = QGroupBox("Welcome to Ticker")
         empty = QVBoxLayout(self.welcome)
         empty.addWidget(label("Connect a health account, pair a heart-rate sensor, or import an export."))
         actions = QHBoxLayout()
         button("Connect a source", lambda: self.nav.setCurrentIndex(3), actions)
         button("Import health data…", self.import_file, actions)
+        if not self.demo:
+            button("Explore sample workout", self.open_demo, actions)
         empty.addLayout(actions)
         body.addWidget(self.welcome)
         self.summaries = QWidget()
@@ -242,6 +262,7 @@ class Window(QMainWindow):
         options = QHBoxLayout()
         self.extra = QComboBox()
         self.extra.setAccessibleName("Third recorder")
+        self.extra.setToolTip("Used when neither of the first two recorders has a reading.")
         self.extra.currentIndexChanged.connect(self.request_series)
         options.addWidget(self.extra)
         self.alias_button = button("Name physical device…", self.name_device, options)
@@ -282,7 +303,11 @@ class Window(QMainWindow):
         self.live_source.activated.connect(lambda index: self.submit(
             "live_source", source=self.live_source.itemData(index)))
         source_row.addWidget(self.live_source)
-        button("Choose Bluetooth device…", self.choose_device, source_row)
+        if self.demo:
+            self.live_source.hide()
+            source_row.addWidget(label("Virtual strap · Simulated heart rate, updated every second"))
+        else:
+            button("Choose Bluetooth device…", self.choose_device, source_row)
         body.addLayout(source_row)
         self.bpm = label("— bpm", 44)
         body.addWidget(self.bpm)
@@ -981,8 +1006,11 @@ class Window(QMainWindow):
                 total = f"   ·   {payload['total']:g} steps" if "total" in payload else ""
                 if payload.get("excluded_overlaps") or payload.get("excluded_boundary_intervals"):
                     total += " · Overlapping or partial intervals excluded"
+                if payload.get("mean") is not None and payload["metric"] == "heart_rate_bpm":
+                    total += (f" · Mean {payload['mean']:g} bpm"
+                              f" · Range {payload['minimum']:g}–{payload['maximum']:g} bpm")
                 self.explanation.setText(
-                    f"Primary first per {payload['alignment']}   ·   "
+                    f"Primary first · {payload['alignment']}   ·   "
                     f"{payload['fallback_count']} of {payload['n']} from fallback{total}")
         elif name == "sessions":
             self.render_sessions(payload)
@@ -1040,6 +1068,8 @@ class Window(QMainWindow):
     def on_error(self, name, message):
         self.pending.discard(name)
         self.notice.setText("{}: {}".format(name.replace("_", " ").capitalize(), message))
+        if name == "device_change":
+            self._preferences = self.state.get("device_views", {}).get(self._db_key, {})
         if name == "sources":
             self.trend.set_points([], empty="Could not load sources")
         if name == "session":
@@ -1047,6 +1077,7 @@ class Window(QMainWindow):
             self.session_chart.set_points([])
             self.export_button.setEnabled(False)
         if name == "series":
+            self.save_view.setEnabled(False)
             self.trend.set_points([], empty="Could not load readings")
             self.explanation.setText(message)
         if name in ("start", "stop", "live_source") and self.live_state:
@@ -1086,6 +1117,9 @@ class Window(QMainWindow):
                 event.accept()
             return
         event.ignore()
+        if self.demo:
+            self.request_quit(confirm=False)
+            return
         can_hide = self.tray.isVisible() and QSystemTrayIcon.isSystemTrayAvailable()
         if self.keep_running.isChecked() and can_hide and not self.live_state.get("session"):
             self.hide()
@@ -1107,7 +1141,7 @@ class Window(QMainWindow):
     def request_quit(self, _checked=False, *, confirm=True):
         if self._closing:
             return
-        if confirm and self.live_state.get("session"):
+        if confirm and not self.demo and self.live_state.get("session"):
             answer = QMessageBox.question(self, "Stop recording and quit?", "The active recording will be saved and background syncing will stop.")
             if answer != QMessageBox.StandardButton.Yes:
                 return

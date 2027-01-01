@@ -85,6 +85,10 @@ class Worker(QObject):
 
     def dispatch(self, name, args):
         rt = self.runtime
+        if getattr(rt, "demo", False) is True and name not in {
+                "sources", "series", "sessions", "session", "device_change", "marker",
+                "start", "stop", "export"}:
+            raise ValueError("Unavailable in the offline demo")
         if name == "sources":
             metric = args["metric"]
             return {"metric": metric, "sources": self.reader.sources(metric),

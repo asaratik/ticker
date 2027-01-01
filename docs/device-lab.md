@@ -1,7 +1,13 @@
 # Ticker device lab
 
-Use a checkout with the normal desktop dependencies installed. Start with the
-isolated replay. Each run requires a new directory. The simulator does not
+Run `ticker --demo` or choose **File → Explore sample workout** to open
+the offline demo. A virtual strap also generates a new reading each second
+on Live recording. Try pause, resume and lap, then stop to inspect History.
+Closing the demo removes its temporary directory. Exported files remain
+where you saved them. This mode starts no API server or cloud connections.
+
+For a persistent replay and MCP access, use a checkout with the normal
+desktop dependencies installed. Each run requires a new directory. The simulator does not
 open the normal database, sign into an account, start a web server, or use a
 Bluetooth radio.
 
