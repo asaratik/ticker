@@ -129,6 +129,62 @@ def test_complete_step_intervals_in_priority_order(tmp_path):
         assert [r[1] for r in out["rows"]] == [5, 10, 7, 30]
 
 
+def test_no_complete_intervals_is_distinct_from_zero_steps(tmp_path):
+    path = tmp_path / "partial.sqlite3"
+    with closing(store.connect(path)) as conn, closing(store.AsyncStore(path)) as writer:
+        a = store.ensure_source(conn, "import", "sim", "Watch")
+        b = store.ensure_source(conn, "import", "sim", "Phone")
+        writer.insert_observations(a, [Observation("steps", START, 0, START+timedelta(minutes=10))])
+        assert writer.flush()
+    with closing(Reader(path)) as reader:
+        choice = dict(primary=f"{a}:0", secondary=f"{b}:0")
+        partial = query(reader, "unified", "steps", **choice)
+        assert partial["excluded_boundary_intervals"] == 1
+        assert partial["total"] is None and partial["n"] == 0
+        complete = reader.tools.call("get_timeseries", dict(
+            metric="steps", view="unified", start=iso_utc(START),
+            end=iso_utc(START+timedelta(minutes=10)), **choice))
+        assert complete["total"] == 0 and complete["n"] == 1
+
+
+@pytest.mark.parametrize("view", ["compare", "unified"])
+def test_open_step_total_cannot_overlap_a_previous_night(view, tmp_path):
+    path = tmp_path / "midnight.sqlite3"
+    # The daily total reserves all of the second day, including 00:00–00:01.
+    midnight = START.replace(hour=0) + timedelta(days=1)
+    with closing(store.connect(path)) as conn, closing(store.AsyncStore(path)) as writer:
+        a = store.ensure_source(conn, "import", "sim", "Watch")
+        b = store.ensure_source(conn, "import", "sim", "Phone")
+        writer.insert_observations(a, [
+            Observation("steps", midnight-timedelta(minutes=1), 100, midnight+timedelta(minutes=1)),
+            Observation("steps", midnight+timedelta(minutes=2), 500)])
+        assert writer.flush()
+    with closing(Reader(path)) as reader:
+        reader.tools.zone = timezone.utc
+        with pytest.raises(ToolError, match="Overlapping"):
+            reader.tools.call("get_timeseries", dict(
+                metric="steps", view=view, primary=f"{a}:0", secondary=f"{b}:0",
+                start=iso_utc(START), end=iso_utc(midnight+timedelta(days=1))))
+
+
+def test_sleep_stages_by_recorder_keep_intervals_and_labels(tmp_path):
+    path = tmp_path / "stages.sqlite3"
+    with closing(store.connect(path)) as conn, closing(store.AsyncStore(path)) as writer:
+        a = store.ensure_source(conn, "import", "sim", "Watch")
+        b = store.ensure_source(conn, "import", "sim", "Ring")
+        for sid, stage in ((a, "deep"), (b, "light")):
+            writer.insert_observations(sid, [
+                Observation("sleep_stage", START + timedelta(seconds=i), 1,
+                            START + timedelta(seconds=i+1), text_value=stage) for i in range(12)])
+        assert writer.flush()
+    with closing(Reader(path)) as reader:
+        out = query(reader, "device", "sleep_stage", primary=f"{a}:0", max_points=10)
+        assert out["columns"] == ["start", "end", "value", "stream"]
+        assert out["n"] == 12 and len(out["rows"]) == 10 and out["truncated"]
+        assert out["rows"][0] == [iso_utc(START), iso_utc(START+timedelta(seconds=1)), "deep", f"{a}:0"]
+        assert "mean" not in out and "maximum" not in out
+
+
 def test_recovery_only_closes_unfinished_manual_streams(tmp_path):
     path = tmp_path / "unfinished.sqlite3"
     with closing(store.connect(path)) as conn, closing(store.AsyncStore(path)) as writer:

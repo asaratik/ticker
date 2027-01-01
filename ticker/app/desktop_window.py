@@ -1003,9 +1003,14 @@ class Window(QMainWindow):
                     f"{display_value(delta, payload['unit'])}   ·   {payload['alignment']}{detail}. "
                     "Recorders may share a sensor.")
             elif payload.get("mode") == "unified":
-                total = f"   ·   {payload['total']:g} steps" if "total" in payload else ""
-                if payload.get("excluded_overlaps") or payload.get("excluded_boundary_intervals"):
-                    total += " · Overlapping or partial intervals excluded"
+                total = f"   ·   {payload['total']:g} steps" if payload.get("total") is not None else ""
+                if payload.get("excluded_overlaps"):
+                    total += f" · Skipped {payload['excluded_overlaps']} overlapping intervals"
+                if payload.get("excluded_boundary_intervals"):
+                    total += " · Excluded intervals ending after this range"
+                if not payload["n"]:
+                    self.explanation.setText("No readings in this view" + total)
+                    return
                 if payload.get("mean") is not None and payload["metric"] == "heart_rate_bpm":
                     total += (f" · Mean {payload['mean']:g} bpm"
                               f" · Range {payload['minimum']:g}–{payload['maximum']:g} bpm")

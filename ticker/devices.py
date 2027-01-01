@@ -1,6 +1,7 @@
 """Read-only, explicit device views. Session device denotes the recorder only."""
 
 from collections import Counter, defaultdict
+from datetime import datetime, time, timedelta, timezone
 from itertools import groupby
 from math import sqrt
 
@@ -101,20 +102,23 @@ def _step_days(rows, zone, end, counts, result):
         counts[key] += 1
         start = parse_iso(ts)
         finish = parse_iso(stop) if stop else None
+        day = start.astimezone(zone).date()
         if finish and finish <= start:
             raise ValueError("Invalid step interval. Inspect one device.")
-        if key in last_end and start < last_end[key]:
-            raise ValueError("Overlapping step intervals. Inspect one device.")
+        # An undelimited total reserves the entire local day. Check the
+        # same bounds both within a route and when merging across routes.
         if finish:
-            last_end[key] = finish
+            left, right = start, finish
+        else:
+            left = datetime.combine(day, time.min, zone).astimezone(timezone.utc)
+            right = datetime.combine(day + timedelta(days=1), time.min, zone).astimezone(timezone.utc)
+        if key in last_end and left < last_end[key]:
+            raise ValueError("Overlapping step intervals. Inspect one device.")
+        last_end[key] = right
         if finish and finish > end:
             result["excluded_boundary_intervals"] += 1
             continue
-        days[start.astimezone(zone).date()][key].append((start, finish, value))
-    for day in days.values():
-        for intervals in day.values():
-            if len(intervals) > 1 and any(not r[1] for r in intervals):
-                raise ValueError("Ambiguous step intervals. Inspect one device.")
+        days[day][key].append((left, right, ts, value))
     return days
 
 
@@ -125,34 +129,31 @@ def _steps(rows, zone, end, keys, counts, result, trace, other, agreement):
             pair = []
             for key, dest in zip(keys, (trace, other)):
                 if key in day:
-                    total = sum(v for _, _, v in day[key])
-                    dest.add([iso_utc(day[key][0][0]), total, key])
+                    total = sum(v for _, _, _, v in day[key])
+                    dest.add([day[key][0][2], total, key])
                     pair.append(total)
             if len(pair) == 2:
                 agreement.add(*pair)
         return
     # Process a full priority tier before admitting any fallback. Never
     # prorate an interval that only partly overlaps a more trusted recorder.
-    from datetime import datetime, time, timedelta
     taken = []
     discarded = 0
     for key in keys:
         accepted = []
         index = 0
-        for day, group in days.items():
-            for start, finish, value in group.get(key, []):
-                left = start if finish else datetime.combine(day, time.min, zone)
-                right = finish or datetime.combine(day + timedelta(days=1), time.min, zone)
+        for group in days.values():
+            for left, right, ts, value in group.get(key, []):
                 while index < len(taken) and taken[index][1] <= left:
                     index += 1
                 if index < len(taken) and taken[index][0] < right:
                     discarded += 1
                     continue
-                accepted.append((left, right, [iso_utc(start), value, key]))
+                accepted.append((left, right, [ts, value, key]))
         taken = sorted(taken + accepted, key=lambda r: r[0])
     for _, _, row in taken:
         trace.add(row)
-    result.update(total=trace.total, excluded_overlaps=discarded,
+    result.update(total=trace.total if trace.n else None, excluded_overlaps=discarded,
                   alignment="whole non-overlapping intervals")
 
 
@@ -229,15 +230,28 @@ def view(conn, metric, start, end, zone, mode, primary, secondary, limit,
     where = " OR ".join("(o.source_id=? AND COALESCE(d.id,0)=?)" for _ in keys)
     clause = {"all": "", "workout": " AND r.kind IN ('manual','workout')",
               "daily": " AND COALESCE(r.kind,'') NOT IN ('manual','workout')"}[context]
-    unit = conn.execute("SELECT unit FROM metrics WHERE name=?", (metric,)).fetchone()[0]
-    rows = conn.execute("""
-        SELECT o.ts,o.value,o.end_ts,o.source_id || ':' || COALESCE(d.id,0)
+    unit, kind = conn.execute("SELECT unit,value_kind FROM metrics WHERE name=?", (metric,)).fetchone()
+    column = "o.text_value" if kind == "categorical" else "o.value"
+    rows = conn.execute(f"""
+        SELECT o.ts,{column},o.end_ts,o.source_id || ':' || COALESCE(d.id,0)
         """ + JOIN + " WHERE m.name=? AND o.ts>=? AND o.ts<? AND (" + where + ")" +
         clause + " ORDER BY o.ts,o.id", (metric, iso_utc(start), iso_utc(end), *params))
     counts = dict.fromkeys(keys, 0)
     result = dict(mode=mode, context=context, metric=metric, unit=unit, streams=names,
                   columns=["time", "value", "stream"], counts=counts, shared_recorder=shared,
                   start=iso_utc(start), end=iso_utc(end))
+    if kind == "categorical":
+        # Preserve complete segments like a source-scoped query. Averaging
+        # the numeric placeholders for sleep stages has no meaning.
+        segments = []
+        for ts, label, stop, key in rows:
+            counts[key] += 1
+            if len(segments) < limit:
+                segments.append([ts, stop, label, key])
+        result.update(columns=["start", "end", "value", "stream"], rows=segments,
+                      n=counts[primary], selected_counts=dict(counts),
+                      sampled=False, truncated=counts[primary] > limit)
+        return result
     trace, other, agreement = Trace(limit), Trace(limit), Agreement()
     if mode == "device":
         for ts, value, _, key in rows:

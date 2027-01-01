@@ -103,8 +103,13 @@ Ordinary source queries retain their existing scope. Example arguments follow.
   Never prorate partial overlaps. A missing end reserves the local day.
   Only starts in the requested window are read. Intervals ending beyond it
   are excluded. Partial days can undercount. Conflicting intervals within
-  one route are rejected. Comparisons use local start-day totals.
+  one route are rejected, including overlaps across midnight. An empty selection
+  returns a null total. A complete interval with zero steps returns zero.
+  Comparisons use local start-day totals.
   The step query limit is 100,000 intervals. Long queries also have a time budget.
+- A single-device sleep stage query returns labeled segments with start and
+  end times. The truncated flag indicates more segments than the requested
+  limit. Stage codes are never averaged.
 - list_sessions returns the raw total and, when groups exist, activity_total
   and activity_ids. get_session returns linked recording IDs and events for
   attached recordings. Legacy untagged sessions can use a source window.

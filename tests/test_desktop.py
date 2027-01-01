@@ -524,6 +524,12 @@ def test_device_controls_with_production_writer(window, tmp_path):
         request, args = controller.calls[-1]
         controller.result.emit(request, worker.dispatch(request, args))
         assert win.mode.currentText() == "By source"
+        win.mode.setCurrentText("Unified")
+        win.context.setCurrentText("Outside workouts")
+        request, args = controller.calls[-1]
+        controller.result.emit(request, worker.dispatch(request, args))
+        assert win.explanation.text() == "No readings in this view"
+        win.context.setCurrentText("All readings")
         win.metric_combo.setCurrentText("Heart rate")
         request, args = controller.calls[-1]
         controller.result.emit(request, worker.dispatch(request, args))
