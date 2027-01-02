@@ -312,6 +312,18 @@ def matches(start, end, other_start, other_end):
     return overlap > 0 and offset <= 120 and overlap >= .9 * longest
 
 
+def link_conflicts(conn, leader, incoming):
+    """Enforce a decision made about any member, even after the leader changes."""
+    return conn.execute("""
+        SELECT MAX(s.source_id=i.source_id AND s.device_id IS i.device_id), COUNT(x.first_id)
+        FROM activity_members m
+        JOIN sessions s ON s.id=m.session_id
+        JOIN sessions i ON i.id=?
+        LEFT JOIN separate_recordings x ON x.first_id=min(i.id,s.id) AND x.second_id=max(i.id,s.id)
+        WHERE m.leader_id=?
+    """, (incoming, leader)).fetchone()
+
+
 def candidates(rows, selected, recorder_keys=None):
     """Offline helper for clients with a visible page of recordings."""
     target = next((row for row in rows if row[0] == selected), None)
@@ -356,11 +368,17 @@ def suggestions(conn, rows, keys):
             left, right = parse_iso(a), parse_iso(b)
             if not matches(begin, finish, left, right):
                 continue
+            dismissed = separate is not None
+            if leader is not None:
+                duplicate, conflicts = link_conflicts(conn, leader, sid)
+                if duplicate:
+                    continue
+                dismissed = bool(conflicts)
             overlap, duration = overlap_seconds(begin, finish, left, right)
             found.append(dict(id=other, recorder=other_key, name=name or route, start=a,
                               overlap_pct=round(100*overlap/duration, 1),
                               start_offset_s=round((left-begin).total_seconds()),
-                              dismissed=separate is not None, existing_activity=leader is not None))
+                              dismissed=dismissed, existing_activity=leader is not None))
         if found:
             result[str(sid)] = found
     return result

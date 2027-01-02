@@ -304,6 +304,7 @@ def seed_baseline(path, writer):
         rows.append(Observation("steps", day, 0 if offset == 15 else 6200 + (offset*1973) % 6800,
                                 day+timedelta(days=1)))
     writer.insert_observations(sid, rows)
+    writer.rebuild_rollups()
     if not writer.flush():
         raise RuntimeError("Could not save demo trend history")
 

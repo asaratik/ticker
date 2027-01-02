@@ -21,7 +21,7 @@ from ticker.ingest.session_logger import SessionLogger
 from ticker.insights import baseline
 from ticker.mcp.tools import ToolError
 from ticker.model import Observation, iso_utc
-from ticker.simulator import VirtualSensor, dual, replay, simulate
+from ticker.simulator import DEFAULT, VirtualSensor, dual, replay, simulate
 
 UTC = timezone.utc
 # The five-minute run crosses the autumn time change in Seattle.
@@ -271,3 +271,38 @@ def test_paired_controls_require_both_sources_and_never_save_paused_data(tmp_pat
             detail = reader.session(row[0])
             assert [r[1] for r in detail["heart_rate"]["rows"]] == [100, 110]
             assert [event["kind"] for event in detail["events"]] == ["pause", "resume", "lap"]
+
+
+def test_dismissal_applies_to_the_entire_activity_until_reconsidered(tmp_path):
+    path = simulate(tmp_path / "separate", start=START)
+    with closing(Reader(path)) as reader, closing(store.AsyncStore(path)) as writer:
+        reader.tools.now = lambda: END
+        a, b, c = [row[0] for row in reader.sessions()["rows"]]
+        writer.device_change("separate", members=[a, c]).result(5)
+        writer.device_change("group", members=[b, a]).result(5)
+        choice, = reader.sessions(review=True)["suggestions"][str(c)]
+        assert choice["id"] == b and choice["dismissed"]
+        with pytest.raises(ValueError, match="kept separate"):
+            writer.device_change("group", members=[b, c]).result(5)
+        assert reader.sessions()["activity_total"] == 2
+        writer.device_change("reconsider", members=[c, b]).result(5)
+        assert not reader.sessions(review=True)["suggestions"][str(c)][0]["dismissed"]
+        writer.device_change("group", members=[b, c]).result(5)
+        assert reader.sessions()["activity_total"] == 1
+
+
+def test_an_existing_activity_cannot_admit_the_same_recorder_twice(tmp_path):
+    path = simulate(tmp_path / "duplicate", start=START, devices=DEFAULT[:2])
+    with closing(store.connect(path)) as conn:
+        a, b = [r[0] for r in conn.execute("SELECT id FROM sessions ORDER BY id")]
+        c = conn.execute(
+            "INSERT INTO sessions(source_id,device_id,start_ts,end_ts,kind) "
+            "SELECT source_id,device_id,start_ts,end_ts,kind FROM sessions WHERE id=?", (b,)
+        ).lastrowid
+    with closing(Reader(path)) as reader, closing(store.AsyncStore(path)) as writer:
+        reader.tools.now = lambda: END
+        writer.device_change("group", members=[a, b]).result(5)
+        assert reader.sessions(review=True)["suggestions"] == {}
+        with pytest.raises(ValueError, match="already includes"):
+            writer.device_change("group", members=[a, c]).result(5)
+        assert reader.sessions()["activity_total"] == 2

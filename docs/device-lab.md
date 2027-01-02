@@ -78,7 +78,9 @@ History suggests completed workouts and manual sessions from distinct routes
 when the starts and ends differ by at most two minutes and the overlap
 covers at least 90% of the longer duration. **Review possible matches**
 lets you link the recordings or **Keep separate**. **Show dismissed matches**
-restores suggestions. You can also attach an import to an existing activity.
+restores suggestions. If a recording joins an activity, prior dismissals still
+apply to the whole activity. You can attach an import from a different
+recorder route to an existing activity.
 Use **Ungroup recordings** to undo the link. All raw recordings remain
 available for inspection and export. Starting both live inputs together
 explicitly links that pair.

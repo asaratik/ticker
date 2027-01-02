@@ -13,6 +13,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -534,3 +535,59 @@ def test_garmin_sign_in_explains_itself_where_it_cannot_run(app):
     status, reply = call(app.url + "/ui/connect/garmin", "POST",
                          {"email": "me@example.com", "password": "pw"})
     assert status == 501 and "3.12" in reply["error"]
+
+
+def test_web_pair_with_real_watch_listener_rejects_sender_changes(tmp_path, monkeypatch):
+    """Drive both HTTP endpoints with only the Bluetooth radio replaced."""
+    from http_source import HTTPHRSource
+    from ticker.app.desktop_data import Reader
+    from ticker.simulator import VirtualSensor
+
+    monkeypatch.delenv("HRM_SOURCE", raising=False)
+    monkeypatch.delenv("TICKER_API_TOKEN", raising=False)
+    monkeypatch.delenv("HRM_DEVICE_ADDRESS", raising=False)
+    devices = {}
+
+    def make_source(kind, out, address):
+        if kind == "http":
+            device = HTTPHRSource(out, host="127.0.0.1", port=0, token="test-token")
+        else:
+            device = VirtualSensor(kind, out, address or "test-strap")
+        devices[kind] = device
+        return device
+
+    path = tmp_path / "paired.sqlite3"
+    rt = Runtime(path, host="127.0.0.1", port=0, builders={}, make_source=make_source)
+    rt.start()
+    try:
+        assert call(rt.url + "/ui/live/source", "POST", {"source": "both"})[0] == 200
+        watch = devices["http"].url
+        assert call(watch + "?device_id=one&hr=140")[0] == 401
+        assert call(rt.url + "/ui/session/start", "POST", {})[0] == 409
+
+        def send(name, hr):
+            assert call(watch + f"?device_id={name}&hr={hr}&token=test-token")[0] == 200
+
+        send("one", 130)
+        wait_for(lambda: rt.live.snapshot()["status"] == "connected")
+        first_watch = devices["http"]
+        rt.live.choose_bluetooth("selected-strap")
+        assert devices["http"] is first_watch
+        assert devices["ble"].address == "selected-strap"
+        wait_for(lambda: rt.live.snapshot()["status"] == "connected")
+        assert call(rt.url + "/ui/session/start", "POST", {"label": "Paired"})[0] == 200
+        assert call(rt.url + "/ui/live/source", "POST", {"source": "http"})[0] == 409
+        send("two", 190)
+        wait_for(lambda: rt.live.snapshot()["status"] == "partial")
+        devices["ble"].sample(now_utc(), 140)
+        send("one", 135)
+        wait_for(lambda: rt.live.snapshot()["status"] == "connected")
+        assert call(rt.url + "/ui/session/stop", "POST", {})[0] == 200
+        with closing(Reader(path)) as reader:
+            reader.tools.now = lambda: now_utc() + timedelta(seconds=1)
+            data = reader.sessions()
+            assert data["activity_total"] == 1 and data["total"] == 2
+            assert sorted([v[1] for v in reader.session(row[0])["heart_rate"]["rows"]]
+                          for row in data["rows"]) == [[135], [140]]
+    finally:
+        rt.stop()

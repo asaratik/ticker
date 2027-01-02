@@ -112,10 +112,7 @@ class Worker(QObject):
             return self.reader.session(args["session_id"])
         if name == "live_source":
             if "address" in args:
-                if rt.live.snapshot().get("session"):
-                    raise ValueError("Stop and save the current recording before changing devices.")
-                rt.settings.update(ble_address=args["address"])
-                rt.live.set_source("off")
+                return rt.live.choose_bluetooth(args["address"])
             return rt.live.set_source(args["source"])
         if name == "scan":
             from bleak import BleakScanner

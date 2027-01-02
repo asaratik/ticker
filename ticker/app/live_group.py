@@ -1,5 +1,6 @@
 """Coordinate a strap and a watch without mixing their queues or RR windows."""
 
+import os
 import threading
 from types import SimpleNamespace
 
@@ -59,6 +60,25 @@ class LiveGroup:
                     raise LiveError("Choose off, ble, http or both")
                 self.settings.update(live_source=kind)
                 self._switch(kind)
+            return self.snapshot()
+
+    def choose_bluetooth(self, address):
+        """Replace only the BLE input. Keep any paired HTTP listener and token."""
+        with self._lock:
+            if self.snapshot()["session"]:
+                raise LiveError("Stop and save before changing devices")
+            if os.environ.get("HRM_DEVICE_ADDRESS"):
+                raise LiveError("HRM_DEVICE_ADDRESS is set in the environment")
+            mode = "both" if self._mode == "both" else "ble"
+            if self.settings.live_source_pinned and mode != self._mode:
+                raise LiveError("HRM_SOURCE is set in the environment")
+            changes = {"ble_address": address}
+            if not self.settings.live_source_pinned:
+                changes["live_source"] = mode
+            self.settings.update(**changes)
+            if "ble" in self._monitors:
+                self._monitors.pop("ble").close()
+            self._switch(mode)
             return self.snapshot()
 
     def snapshot(self):

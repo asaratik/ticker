@@ -20,6 +20,8 @@ def metric_label(name):
 def display_value(value, unit):
     if value is None:
         return "—"
+    if unit == "count":
+        return f"{value:,.0f} {'step' if value == 1 else 'steps'}"
     if unit == "s":
         minutes = round(value / 60)
         return "{}h {}m".format(minutes // 60, minutes % 60)

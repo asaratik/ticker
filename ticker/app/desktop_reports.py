@@ -74,7 +74,9 @@ class Report(QWidget):
             notes.append(details)
             for row in series["rows"]:
                 rows.append((source, row[0], display_value(row[1], unit), row[-1]))
-        self.title.setText("Last 30 days · Saved recorder choices · Today excluded from baseline")
+        view = {"device": "By device", "unified": "Unified", "compare": "Compare"}.get(
+            result.get("view"), "By source")
+        self.title.setText(f"Last 30 days · {view} · Today excluded from baseline")
         self.detail.setText("\n".join(notes + result.get("notes", [])) or "No readings in the last 30 days")
         self.populate(("Source", "Local day", result["daily_value"].capitalize(), "Readings"),
                       sorted(rows, key=lambda r: r[1], reverse=True))
