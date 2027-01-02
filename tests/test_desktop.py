@@ -618,3 +618,73 @@ def test_offline_demo_runs_through_real_controls_without_personal_database(qt_ap
         qt_app.processEvents()
     assert not path.parent.exists()
     assert not (tmp_path / "untouched").exists()
+
+
+def test_demo_reports_route_match_decisions_and_paired_recording(qt_app, monkeypatch):
+    from ticker.app.demo import DemoRuntime
+    from ticker.app.desktop_reports import Route
+
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: False)
+    controller = Controller(DemoRuntime)
+    errors = []
+    controller.error.connect(lambda name, message: errors.append((name, message)))
+    win = Window(controller, demo=True)
+    win.show()
+    controller.start()
+    try:
+        wait_for(lambda: len(win.trend.points) == 300, timeout=15)
+        win.report_tabs.setCurrentIndex(2)
+        wait_for(lambda: win.report.grid.rowCount() == 3)
+        assert "290 matched pairs" in win.report.title.text()
+        assert "10 readings from fallback" in win.report.title.text()
+        win.report_tabs.setCurrentIndex(1)
+        win.metric_combo.setCurrentIndex(win.metric_combo.findData("resting_heart_rate_bpm"))
+        wait_for(lambda: win.report.grid.rowCount() == 28)
+        assert "median" in win.report.detail.text()
+        win.nav.setCurrentIndex(2)
+        wait_for(lambda: win.history.rowCount() == 2)
+        win.history.selectRow(next(i for i in range(2) if "FIT" in win.history.item(i, 1).text()))
+        wait_for(lambda: win.route_button.isVisible())
+        assert "870 m" in win.history_detail.text()
+        win.route_button.click()
+        wait_for(lambda: win.findChild(Route) is not None)
+        route = win.findChild(Route)
+        assert len(route.points) == 300
+        route.window().close()
+        win.group_action.click()
+        wait_for(lambda: "Review" in win.group_action.text() and win.group_action.isVisible())
+
+        def keep_separate(dialog):
+            next(v for v in dialog.findChildren(QPushButton) if "Keep separate" in v.text()).click()
+            return dialog.result()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(QDialog, "exec", keep_separate)
+            win.group_action.click()
+        wait_for(lambda: win.restore_suggestions.isVisible())
+        win.restore_suggestions.click()
+        wait_for(lambda: win.group_action.isVisible())
+        win.nav.setCurrentIndex(1)
+        index = win.live_source.findData("both")
+        win.live_source.setCurrentIndex(index)
+        win.live_source.activated.emit(index)
+        wait_for(lambda: "channels" in win.live_state and win.live_state.get("status") == "connected")
+        win.record_button.click()
+        wait_for(lambda: all((v.get("session") or {}).get("n", 0) > 0
+                             for v in win.live_state["channels"].values()))
+        assert win.watch_status.isVisible() and not win.live_source.isEnabled()
+        win.record_button.click()
+        wait_for(lambda: not win.live_state["session"])
+        win.nav.setCurrentIndex(2)
+        wait_for(lambda: win.history.rowCount() == 4)
+        assert "3 entries after grouping" in win.history_count.text()
+        assert not errors
+    finally:
+        win.poll.stop()
+        controller.shutdown()
+        wait_for(lambda: not controller.thread.isRunning(), timeout=15)
+        win._closing = True
+        win.tray.hide()
+        win.close()
+        win.deleteLater()
+        qt_app.processEvents()

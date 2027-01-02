@@ -305,7 +305,7 @@ def available() -> List[Tuple[int, str, Path]]:
     return found
 
 
-LATEST_VERSION = 5
+LATEST_VERSION = 6
 
 
 def current_version(conn: sqlite3.Connection) -> int:

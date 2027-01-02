@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ticker import config as tconfig, devices, device_settings
 from ticker.db import queries
+from ticker.insights import DailyValues, baseline
 from ticker.mcp import sleep as sleeplib
 from ticker.mcp.readonly import DatabaseUnavailable, QueryTimeout
 from ticker.model import iso_utc, now_utc, parse_iso
@@ -154,7 +155,9 @@ SPECS = (
         "energy, sleep duration). Ranges over about three months are grouped "
         "by week and over two years by month unless group_by says "
         "otherwise. When several sources count the same accumulating metric "
-        "each is shown separately rather than summed. For sleep stages use "
+        "each is shown separately unless a saved recorder rule applies. "
+        "Baseline compares the latest completed day with at least seven observed "
+        "days in the preceding four weeks within the requested range. For sleep stages use "
         "get_sleep.",
         {
             "metrics": {"type": "array", "items": {"type": "string"},
@@ -167,6 +170,10 @@ SPECS = (
                          "enum": ["auto", "day", "week", "month"],
                          "description": "Row per day, per week (Monday start) "
                                         "or per month. Default: auto."},
+            "view": {"type": "string", "enum": ["auto", "sources", "preferred"],
+                     "description": "Auto uses saved rules if present. Sources ignores them. Preferred requires one."},
+            "context": {"type": "string", "enum": ["all", "workout", "daily"],
+                        "description": "Use a saved rule for this context. Scoped contexts need a rule."},
             "source_id": _SOURCE_ID,
         },
         ("metrics",)),
@@ -198,6 +205,7 @@ SPECS = (
                         "description": "Workout includes attached exercise records. Daily excludes those records."},
             "fallbacks": {"type": "array", "items": {"type": "string"}, "maxItems": 6,
                           "description": "Additional ordered recorder keys after secondary, unified only."},
+            "quality": {"type": "boolean", "description": "Include HR occupancy and gaps between first and last samples."},
             "primary": {"type": "string", "description": "Recorder key from devices."},
             "secondary": {"type": "string", "description": "Second key for unified or compare."},
             "source_id": _SOURCE_ID,
@@ -209,8 +217,9 @@ SPECS = (
         "the Ticker app (kind 'manual'), vendor workouts ('workout') and "
         "sleep periods ('sleep'), with source, device, local start and end, "
         "duration and how many readings each holds. An end of null means "
-        "still in progress. When grouped, activity_total counts each linked activity once and activity_ids maps recordings to leaders. Use get_session for detail.",
+        "still in progress. Set review to true for possible duplicates. When grouped, activity_total counts each linked activity once and activity_ids maps recordings to leaders. Use get_session for detail.",
         {
+            "review": {"type": "boolean", "description": "Include overlap suggestions for completed workouts."},
             "start": _when("Window start", "30 days before end"),
             "end": _when("Window end", "now"),
             "kind": {"type": "string",
@@ -717,12 +726,65 @@ class Tools:
         lo = queries.day_bounds(since.isoformat(), self.zone)[0]
         hi = queries.day_bounds(until.isoformat(), self.zone)[1]
         sources = self._source_names(conn)
-        results = [self._daily_metric(conn, name.strip(), days, lo, hi, group,
-                                      source_id, sources, today)
-                   for name in names]
+        mode = _str(args, "view", "auto", ("auto", "preferred", "sources"))
+        context = _str(args, "context", "all", ("all", "daily", "workout"))
+        if (source_id is not None and mode == "preferred") or (
+                context != "all" and (mode == "sources" or source_id is not None)):
+            raise ToolError("Choose a source or a saved device context")
+        saved = device_settings.preferences(conn) if mode != "sources" and source_id is None else {}
+        results = []
+        for raw in names:
+            name = raw.strip()
+            key = name if context == "all" else f"{name}/{context}"
+            spec = saved.get(key)
+            if not spec and (mode == "preferred" or context != "all"):
+                raise ToolError(f"No saved selection for {name} in {context}. Remember a view first.")
+            if spec and spec.get("view"):
+                results.append(self._selected_days(conn, name, days, lo, hi, group, spec, context))
+                continue
+            selected = spec.get("source_id") if spec else source_id
+            if selected is not None and selected not in sources:
+                raise ToolError("Saved source is unavailable. Choose a new view.")
+            results.append(self._daily_metric(conn, name, days, lo, hi, group, selected, sources, today))
         return {"from": since.isoformat(), "to": until.isoformat(),
                 "group_by": group, "timezone": zone_name(self.zone),
                 "results": results}
+
+    def _selected_days(self, conn, name, days, lo, hi, group, spec, context):
+        metric = self._metric(conn, name)
+        if metric["kind"] == "categorical":
+            raise ToolError("Use get_sleep for sleep stages")
+        total = metric["kind"] in ("interval", "cumulative")
+        out = dict(metric=name, unit=metric["unit"], kind=metric["kind"],
+                   daily_value="total" if total else "average", view=spec["view"],
+                   context=context, series=[])
+        # A comparison has two independent series. A unified rule chooses each
+        # sample once and only then aggregates the chosen points into local days.
+        first, second = DailyValues(self.zone), DailyValues(self.zone)
+        end = parse_iso(hi)
+        if days[-1] == self._today():
+            end = min(end, self.now())
+        try:
+            result = devices.view(conn, name, parse_iso(lo), end, self.zone,
+                                  spec["view"], spec.get("primary"), spec.get("secondary"),
+                                  10, spec.get("fallbacks"), context,
+                                  on_point=first.add, on_other=second.add)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        compare = spec["view"] == "compare"
+        streams = [(spec["primary"], first)]
+        if compare:
+            streams.append((spec["secondary"], second))
+        for key, buckets in streams:
+            label = "Unified" if spec["view"] == "unified" else result["streams"][key]
+            series = self._shape_days(buckets.values(), group, total, None, label, len(days))
+            for field in ("streams", "selected_counts", "fallback_count", "excluded_overlaps",
+                          "excluded_boundary_intervals", "shared_recorder"):
+                if field in result:
+                    series[field] = {key: result[field][key]} if compare and field in (
+                        "streams", "selected_counts") else result[field]
+            out["series"].append(series)
+        return out
 
     def _daily_metric(self, conn, name, days, lo, hi, group, source_id,
                       sources, today) -> Dict[str, Any]:
@@ -818,8 +880,7 @@ class Tools:
         values.update(self._live_days(conn, metric_id, recent))
         return values, note
 
-    @staticmethod
-    def _shape_days(values: Dict[str, tuple], group: str, total: bool,
+    def _shape_days(self, values: Dict[str, tuple], group: str, total: bool,
                     source_id: Optional[int], label: str,
                     span: int) -> Dict[str, Any]:
         daily = sorted(values.items())
@@ -873,6 +934,7 @@ class Tools:
                 "latest": {"day": points[-1][0], "value": _num(points[-1][1])},
             })
         series["summary"] = summary
+        series["baseline"] = baseline(values, total, self._today())
         return series
 
     # -- get_timeseries --------------------------------------------------
@@ -892,6 +954,9 @@ class Tools:
                           MAX_POINTS_LIMIT)
         source_id = self._source_arg(conn, args)
         mode = _str(args, "view")
+        quality = args.get("quality", False)
+        if not isinstance(quality, bool) or (quality and mode not in ("device", "preferred", "unified", "compare")):
+            raise ToolError("Quality needs a device view and a boolean")
         if mode or any(k in args for k in ("view", "primary", "secondary", "context", "fallbacks")):
             if source_id is not None or "bucket" in args:
                 raise ToolError("Device views use recorder keys and automatic sampling")
@@ -909,7 +974,7 @@ class Tools:
             try:
                 return devices.view(conn, metric["name"], since, until, self.zone, mode,
                                     args.get("primary"), args.get("secondary"), max_points,
-                                    args.get("fallbacks"), context)
+                                    args.get("fallbacks"), context, quality=quality)
             except ValueError as exc:
                 raise ToolError(str(exc)) from exc
         out: Dict[str, Any] = {
@@ -1047,6 +1112,8 @@ class Tools:
                         "end", "duration_min", "readings"],
             "rows": rows,
         }
+        if args.get("review") is True:
+            out["suggestions"] = devices.suggestions(conn, rows, recorder_keys)
         if conn.execute("SELECT 1 FROM activity_members LIMIT 1").fetchone():
             out["activity_total"] = conn.execute(
                 "SELECT COUNT(DISTINCT COALESCE(a.leader_id,s.id)) FROM sessions s "

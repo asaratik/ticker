@@ -208,7 +208,7 @@ def test_upgrade_preserves_legacy_rows_and_makes_backup(tmp_path):
         sid = store.ensure_source(conn, "pull", "vendor", "Test")
         conn.execute("INSERT INTO observations(source_id,metric_id,ts,value,ingested_at) "
                      "VALUES (?,?,?,?,?)", (sid, store.metric_ids(conn)[HR], iso_utc(START), 71, iso_utc(START)))
-    assert migrate.migrate(path) == [5]
+    assert migrate.migrate(path) == [5, 6]
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT value,recorder_id FROM observations").fetchall() == [(71, None)]
     with closing(sqlite3.connect(migrate.backup_path(path, 4))) as old:

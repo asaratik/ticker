@@ -50,7 +50,8 @@ def write(conn, source_id, metric, samples, zone=UTC):
 def test_seeded_metrics_are_listed(conn):
     names = {m["name"] for m in queries.list_metrics(conn)}
     assert "heart_rate_bpm" in names
-    assert len(names) == 15
+    assert len(names) == 16
+    assert "distance_m" in names
     assert {"resting_heart_rate_bpm", "stress_level", "body_battery"} <= names
 
 

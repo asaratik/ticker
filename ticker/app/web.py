@@ -12,7 +12,7 @@ shipped as package data: no build step, no framework, nothing to install.
                                 minutes, the running session (polled each second)
     GET  /ui/state              everything else: sources, metrics, jobs and
                                 agent setup (polled every few seconds)
-    POST /ui/live/source        {"source": "off" | "ble" | "http"}
+    POST /ui/live/source        {"source": "off" | "ble" | "http" | "both"}
     POST /ui/session/start      {"label": "..."}
     POST /ui/session/stop
     POST /ui/sync/{id}          sync a cloud account now

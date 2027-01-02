@@ -5,6 +5,7 @@ from collections import defaultdict
 from datetime import timedelta
 
 from ticker.model import iso_utc, parse_iso
+from ticker.devices import link_conflicts, matches
 
 
 def preferences(conn):
@@ -38,23 +39,59 @@ def apply_change(conn, sessions, action, values):
         conn.execute("INSERT INTO device_preferences VALUES (?,?,?) "
                      "ON CONFLICT(metric,context) DO UPDATE SET selection=excluded.selection",
                      (spec["metric"], spec.get("context", "all"), json.dumps(spec)))
-    elif action == "group":
+    elif action == "pair_live":
+        # Both starts were explicitly requested in one operation. Link the
+        # active IDs transactionally, before a crash can split the activity.
+        ids = [sessions.get(stream) for stream in values["streams"]]
+        if len(ids) != 2 or None in ids or ids[0] == ids[1]:
+            raise ValueError("Both live recordings must be active")
+        conn.executemany("INSERT INTO activity_members VALUES (?,?)", [(sid, ids[0]) for sid in ids])
+    elif action in ("group", "separate", "reconsider"):
         members = values["members"]
         if not 2 <= len(members) <= 50 or len(set(members)) != len(members):
             raise ValueError("Select distinct recordings")
         anchor = None
         for sid in members:
-            row = conn.execute("SELECT start_ts,end_ts FROM sessions WHERE id=? AND "
+            row = conn.execute("SELECT start_ts,end_ts,source_id,device_id FROM sessions WHERE id=? AND "
                                "kind IN ('manual','workout') AND end_ts IS NOT NULL", (sid,)).fetchone()
             if not row:
                 raise ValueError("Only saved exercise recordings can be grouped")
-            start, end = map(parse_iso, row)
+            start, end = map(parse_iso, row[:2])
             if anchor is None:
-                anchor = (start, end)
-            if (max(start, anchor[0]) >= min(end, anchor[1]) or
-                    any(abs(t - a) > timedelta(seconds=30) for t, a in zip((start, end), anchor))):
-                raise ValueError("The recordings no longer overlap closely")
-            conn.execute("INSERT INTO activity_members VALUES (?,?)", (sid, members[0]))
+                anchor = (start, end, row[2:])
+                continue
+            if row[2:] == anchor[2] or not matches(start, end, anchor[0], anchor[1]):
+                raise ValueError("Choose overlapping workouts from different recorders")
+            pair = sorted((members[0], sid))
+            if action == "separate":
+                conn.execute("INSERT OR IGNORE INTO separate_recordings VALUES (?,?)", pair)
+            elif action == "reconsider":
+                # A possible match can refer to a whole activity. Undo only
+                # dismissals between its recordings and the incoming one.
+                for first, other in (pair, reversed(pair)):
+                    conn.execute("""
+                        DELETE FROM separate_recordings
+                        WHERE (first_id=? AND second_id IN (
+                            SELECT ? UNION SELECT session_id FROM activity_members WHERE leader_id=?))
+                           OR (second_id=? AND first_id IN (
+                            SELECT ? UNION SELECT session_id FROM activity_members WHERE leader_id=?))
+                    """, (first, other, other, first, other, other))
+        if action == "group":
+            leader = members[0]
+            existing = conn.execute("SELECT leader_id FROM activity_members WHERE session_id=?", (leader,)).fetchone()
+            if existing and existing[0] != leader:
+                raise ValueError("Review the current activity before adding another recording")
+            if not existing:
+                conn.execute("INSERT INTO activity_members VALUES (?,?)", (leader, leader))
+            for sid in members[1:]:
+                if conn.execute("SELECT 1 FROM activity_members WHERE session_id=?", (sid,)).fetchone():
+                    raise ValueError("This recording already belongs to an activity")
+                duplicate, dismissed = link_conflicts(conn, leader, sid)
+                if duplicate:
+                    raise ValueError("This activity already includes that recorder")
+                if dismissed:
+                    raise ValueError("These recordings were kept separate. Show dismissed matches first.")
+                conn.execute("INSERT INTO activity_members VALUES (?,?)", (sid, leader))
     elif action == "ungroup":
         conn.execute("DELETE FROM activity_members WHERE leader_id=?", (values["leader"],))
     elif action == "marker":

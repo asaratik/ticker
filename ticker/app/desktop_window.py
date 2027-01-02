@@ -18,6 +18,7 @@ from ticker.app.desktop_chart import Chart
 from ticker.app.desktop_data import chart_points, display_value, metric_label
 from ticker.model import parse_iso
 from ticker.devices import candidates, distinct_labels
+from ticker.app.desktop_reports import Report, Route
 
 ICON_PATH = Path(__file__).parent / "static" / "ticker.png"
 
@@ -81,6 +82,8 @@ class Window(QMainWindow):
         self._preferences = {}
         self._recordings = []
         self._recorder_keys = {}
+        self._suggestions = {}
+        self._report_request = None
         self._groups = []
         self._loaded_metric = None
         self._ask_id = None
@@ -89,7 +92,21 @@ class Window(QMainWindow):
         self._device_dialog = None
         self._device_combo = None
         self.setWindowTitle("Ticker · Offline demo" if demo else "Ticker")
-        self.resize(1050, 800)
+        self.resize(1060, 820)
+        self.setStyleSheet("""
+            QGroupBox { border: 1px solid palette(midlight); border-radius: 8px;
+                        padding: 9px 5px 3px; margin-top: 7px; font-weight: 600; }
+            QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 4px; }
+            QTabBar::tab { border-bottom: 2px solid transparent; padding: 6px 11px; }
+            QTabBar::tab:selected { color: palette(text); border-color: palette(highlight);
+                                    font-weight: 600; background: palette(base); }
+            QTabBar::tab:hover { background: palette(alternate-base); }
+            QComboBox, QLineEdit, QPushButton { min-height: 23px; padding: 2px 5px; }
+            QPushButton#primary:enabled { color: palette(highlighted-text);
+                background: palette(highlight); border-radius: 5px; padding: 3px 11px; }
+            QHeaderView::section { padding: 4px; border: 0; font-weight: 600; }
+            QTableWidget { border: 1px solid palette(midlight); border-radius: 5px; }
+        """)
         self.setMinimumSize(720, 520)
         self.setWindowIcon(QIcon(str(ICON_PATH)))
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
@@ -126,7 +143,7 @@ class Window(QMainWindow):
             page = QWidget()
             body = QVBoxLayout(page)
             body.setContentsMargins(6, 6, 6, 6)
-            body.setSpacing(16)
+            body.setSpacing(10)
             build(body)
             body.addStretch()
             scroll = QScrollArea()
@@ -202,15 +219,15 @@ class Window(QMainWindow):
         body.addWidget(label(subtitle))
 
     def overview_page(self, body):
-        self.title(body, "Overview", "Latest individual readings · Choose how to combine them in Trends.")
+        self.title(body, "Overview", "Latest measurements from each source. Explore saved device choices below.")
         self.welcome = QGroupBox("Welcome to Ticker")
         empty = QVBoxLayout(self.welcome)
-        empty.addWidget(label("Connect a health account, pair a heart-rate sensor, or import an export."))
+        empty.addWidget(label("Try the sample workout or add your first recording. You can change which device takes priority later."))
         actions = QHBoxLayout()
         button("Connect a source", lambda: self.nav.setCurrentIndex(3), actions)
         button("Import health data…", self.import_file, actions)
         if not self.demo:
-            button("Explore sample workout", self.open_demo, actions)
+            button("Explore sample workout", self.open_demo, actions).setObjectName("primary")
         empty.addLayout(actions)
         body.addWidget(self.welcome)
         self.summaries = QWidget()
@@ -226,8 +243,14 @@ class Window(QMainWindow):
             cards.addWidget(card)
             self.summary_labels.append((value, source))
         body.addWidget(self.summaries)
-        chart_group = QGroupBox("Trends")
+        self.report_tabs = QTabBar()
+        self.report_tabs.setAccessibleName("Overview sections")
+        for title in ("Trends", "Daily insights", "Data quality"):
+            self.report_tabs.addTab(title)
+        body.addWidget(self.report_tabs)
+        chart_group = QWidget()
         chart_layout = QVBoxLayout(chart_group)
+        chart_layout.setContentsMargins(0, 0, 0, 0)
         selectors = QHBoxLayout()
         self.metric_combo = QComboBox()
         self.metric_combo.setAccessibleName("Trend metric")
@@ -274,9 +297,13 @@ class Window(QMainWindow):
         self.explanation = label()
         chart_layout.addWidget(self.explanation)
         self.trend = Chart()
-        self.change_view()
         chart_layout.addWidget(self.trend)
-        button("Save chart as PNG…", self.save_chart, chart_layout)
+        self.save_chart_button = button("Save chart as PNG…", self.save_chart, chart_layout)
+        self.report = Report()
+        chart_layout.addWidget(self.report)
+        self.report.hide()
+        self.change_view()
+        self.report_tabs.currentChanged.connect(self.change_view)
         body.addWidget(chart_group)
         self.metric_combo.currentIndexChanged.connect(self.metric_changed)
         self.source.currentIndexChanged.connect(self.request_series)
@@ -303,16 +330,22 @@ class Window(QMainWindow):
         self.live_source.setAccessibleName("Live heart-rate source")
         for title, value in (("Off", "off"), ("Bluetooth sensor", "ble"), ("Watch / HTTP", "http")):
             self.live_source.addItem(title, value)
+        self.live_source.addItem("Strap + watch", "both")
         self.live_source.activated.connect(lambda index: self.submit(
             "live_source", source=self.live_source.itemData(index)))
         source_row.addWidget(self.live_source)
         if self.demo:
-            self.live_source.hide()
-            source_row.addWidget(label("Virtual strap · Simulated heart rate, updated every second"))
+            self.live_source.clear()
+            self.live_source.addItem("Virtual strap", "ble")
+            self.live_source.addItem("Virtual strap + watch", "both")
+            source_row.addWidget(label("Simulated readings every second"))
         else:
             button("Choose Bluetooth device…", self.choose_device, source_row)
         body.addLayout(source_row)
-        self.bpm = label("— bpm", 44)
+        self.watch_status = label()
+        self.watch_status.hide()
+        body.addWidget(self.watch_status)
+        self.bpm = label("— bpm", 38)
         body.addWidget(self.bpm)
         self.live_chart = Chart()
         body.addWidget(self.live_chart)
@@ -322,6 +355,7 @@ class Window(QMainWindow):
         self.recording_name.setPlaceholderText("Recording name (optional)")
         recording.addWidget(self.recording_name, 1)
         self.record_button = button("Start recording", self.record, recording)
+        self.record_button.setObjectName("primary")
         self.record_button.setEnabled(False)
         self.pause = button("Pause", self.toggle_pause, recording)
         self.lap = button("Lap", lambda: self.submit("marker", kind="lap"), recording)
@@ -333,6 +367,8 @@ class Window(QMainWindow):
 
     def history_page(self, body):
         self.title(body, "History", "Newest 50 saved sessions. Select one to inspect its data.")
+        self.history_count = label()
+        body.addWidget(self.history_count)
         self.history = table(("Recording", "Device / source", "Started", "Minutes"))
         self.history.setAccessibleName("Saved recordings")
         self.history.setMinimumHeight(175)
@@ -340,10 +376,14 @@ class Window(QMainWindow):
         body.addWidget(self.history)
         self.group_action = button("Review overlapping recordings…", self.review_group, body)
         self.group_action.hide()
+        self.restore_suggestions = button("Show dismissed matches", self.reconsider, body)
+        self.restore_suggestions.hide()
         self.group_note = label()
         body.addWidget(self.group_note)
         self.history_detail = label("No saved sessions yet. Start a recording or import health data.")
         body.addWidget(self.history_detail)
+        self.route_button = button("Preview GPS route…", self.preview_route, body)
+        self.route_button.hide()
         self.session_chart = Chart()
         body.addWidget(self.session_chart)
         self.raw_export = QCheckBox("Raw samples attached to this recording only")
@@ -563,7 +603,20 @@ class Window(QMainWindow):
         status = data.get("error") or data.get("message") or data.get("status", "off")
         self.live_status.setText("{} · {}".format(data.get("device") or "Heart-rate source", status))
         self.bpm.setText(display_value(data.get("bpm"), "bpm"))
-        self.live_chart.set_points([(point[0] / 1000, point[1]) for point in data.get("points", [])])
+        channels = data.get("channels")
+        self.watch_status.setVisible(bool(channels))
+        secondary = []
+        if channels:
+            strap, watch = channels["ble"], channels["http"]
+            self.live_status.setText("Solid · Strap · " + (strap.get("error") or strap.get("message")
+                                                           or strap["status"]))
+            readings = (watch.get("session") or {}).get("n")
+            count = f" · {readings} readings" if readings is not None else ""
+            self.watch_status.setText("Dashed · Watch · " + (watch.get("error") or watch.get("message")
+                                        or watch["status"]) + " · " + display_value(watch["bpm"], "bpm") + count)
+            secondary = [(t / 1000, hr) for t, hr in watch["points"]]
+        self.live_chart.set_points([(point[0] / 1000, point[1]) for point in data.get("points", [])],
+                                   comparison=secondary)
         index = self.live_source.findData(data.get("source"))
         if index >= 0:
             self.live_source.setCurrentIndex(index)
@@ -613,6 +666,14 @@ class Window(QMainWindow):
         return metric if context == "all" else f"{metric}/{context}"
 
     def context_changed(self, *_):
+        if self.report_tabs.currentIndex() == 1:
+            # Keep the hidden trend controls in sync with the chosen context.
+            if self._loaded_metric:
+                self._loaded_metric = None
+                self.populate_views(self._view_payload)
+            else:
+                self.request_series()
+            return
         if self._loaded_metric and self.mode.currentData() != "source":
             saved = self._preferences.get(self.preference_key())
             if isinstance(saved, dict) and saved.get("view"):
@@ -623,6 +684,8 @@ class Window(QMainWindow):
 
     def metric_changed(self, *_):
         self._loaded_metric = None
+        self._report_request = None
+        self.report.reset("Loading readings…")
         self.explanation.clear()
         self.save_view.setEnabled(False)
         self.source.clear()
@@ -635,14 +698,23 @@ class Window(QMainWindow):
 
     def change_view(self, *_):
         mode = self.mode.currentData()
-        pair = mode in ("unified", "compare")
-        self.source.setVisible(mode == "source")
-        self.context.setVisible(mode != "source")
-        self.alias_button.setVisible(mode != "source")
+        index = self.report_tabs.currentIndex()
+        daily = index == 1
+        source = mode == "source"
+        self.trend.setVisible(index == 0)
+        self.save_chart_button.setVisible(index == 0)
+        self.explanation.setVisible(index == 0)
+        self.report.setVisible(index != 0)
+        self.mode.setVisible(not daily)
+        self.range.setVisible(not daily)
+        self.source.setVisible(not daily and source)
+        self.context.setVisible(daily or not source)
+        self.alias_button.setVisible(not daily and not source)
         self.alias_button.setEnabled(bool(self.primary.currentData(Qt.ItemDataRole.UserRole + 1)))
-        self.extra.setVisible(mode == "unified")
-        self.primary.setVisible(mode != "source")
-        self.secondary.setVisible(pair)
+        self.extra.setVisible(not daily and mode == "unified")
+        self.save_view.setVisible(not daily)
+        self.primary.setVisible(not daily and not source)
+        self.secondary.setVisible(not daily and mode in ("unified", "compare"))
         self.request_series()
 
     def remember_view(self):
@@ -670,6 +742,10 @@ class Window(QMainWindow):
         metric = selection["metric"]
         if not self._ready or not metric or self._loaded_metric != metric:
             return
+        self._report_request = None
+        if self.report_tabs.currentIndex() == 1:
+            self.request_report("daily", dict(metric=metric, context=self.context.currentData()))
+            return
         pair = "secondary" in selection
         valid = bool(selection["source_id"] or selection.get("primary"))
         if pair:
@@ -680,13 +756,23 @@ class Window(QMainWindow):
         self.save_view.setEnabled(bool(valid))
         self.explanation.setText("")
         if not valid:
+            self.report.reset("Choose distinct recorders for heart rate or steps"
+                              if pair else "No readings available")
             self.trend.set_points([], empty="Choose distinct recorders for heart rate or steps"
                                   if pair else "No readings available")
+            return
+        if self.report_tabs.currentIndex() == 2:
+            self.request_report("quality", selection)
             return
         if selection != getattr(self, "_last_selection", None):
             self.trend.set_points([], empty="Loading readings…")
         self._last_selection = selection
         self.controller.submit("series", **selection)
+
+    def request_report(self, name, selection):
+        self._report_request = (name, selection)
+        self.report.reset("Loading readings…")
+        self.controller.submit(name, **selection)
 
     def populate_views(self, payload):
         first = self._loaded_metric != payload["metric"]
@@ -738,6 +824,7 @@ class Window(QMainWindow):
         if selected:
             self._selected_session = self.history.item(selected[0].row(), 0).data(Qt.ItemDataRole.UserRole)
             self.export_button.setEnabled(False)
+            self.route_button.hide()
             self.session_chart.set_points([], empty="Loading recording…")
             self.history_detail.setText("Loading recording…")
             self.update_group()
@@ -747,42 +834,81 @@ class Window(QMainWindow):
         return next((group for group in self._groups
                      if isinstance(group, list) and self._selected_session in group), None)
 
+    def preview_route(self):
+        path = None
+        if not self.demo:
+            path, _ = QFileDialog.getOpenFileName(self, "Choose the original FIT file", "", "FIT (*.fit *.FIT)")
+            if not path:
+                return
+        self.submit("route", session_id=self._selected_session, path=path)
+
+    def show_route(self, points):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Workout route")
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(Route(points))
+        layout.addWidget(label("North up · The ring marks the start and the dot marks the end."))
+        layout.addWidget(label("Drawn from the FIT file on this device. Ticker does not save the coordinates."))
+        dialog.resize(530, 420)
+        dialog.show()
+
+    def matches_for_selection(self, dismissed=False):
+        return [m for m in self._suggestions.get(str(self._selected_session), [])
+                if m["dismissed"] == dismissed]
+
     def update_group(self):
         group = self.active_group()
-        matches = candidates(self._recordings, self._selected_session, self._recorder_keys)
+        matches = self.matches_for_selection()
         self.group_action.setVisible(bool(matches or group))
-        self.group_action.setText("Ungroup recordings" if group else "Review overlapping recordings…")
-        self.group_note.setText("One activity · recordings " + ", ".join(map(str, group))
-                                if group else "")
+        self.restore_suggestions.setVisible(not group and bool(self.matches_for_selection(True)))
+        self.group_action.setText("Ungroup recordings" if group else "Review possible matches…")
+        text = ("One activity · recordings " + ", ".join(map(str, group)) if group else
+                "Recordings overlap. Review them before linking." if matches else "")
+        self.group_note.setText(text)
+        self.group_note.setVisible(bool(text))
+
+    def reconsider(self):
+        other = [m["id"] for m in self.matches_for_selection(True)]
+        if other:
+            self.submit("device_change", action="reconsider", members=[self._selected_session, *other[:49]])
 
     def review_group(self):
         group = self.active_group()
         if group:
             self.submit("device_change", action="ungroup", leader=group[0])
-        else:
-            current = self._selected_session
-            matches = candidates(self._recordings, current, self._recorder_keys)
-            dialog = QDialog(self)
-            dialog.setWindowTitle("Group as one activity")
-            layout = QVBoxLayout(dialog)
-            layout.addWidget(label("Select recordings of the same workout. Originals stay available."))
-            choices = []
-            for row in matches:
-                choice = QCheckBox(f"#{row[0]} · {row[4] or row[3]} · {stamp(row[5])}")
-                choice.setEnabled(not any(isinstance(g, list) and row[0] in g for g in self._groups))
-                layout.addWidget(choice)
-                choices.append((choice, row[0]))
-            actions = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
-                                       QDialogButtonBox.StandardButton.Cancel)
-            actions.accepted.connect(dialog.accept)
-            actions.rejected.connect(dialog.reject)
-            layout.addWidget(actions)
-            accepted = dialog.exec()
-            selected = [sid for check, sid in choices if check.isChecked()]
-            dialog.deleteLater()
-            if not accepted or not selected or current != self._selected_session:
-                return
-            self.submit("device_change", action="group", members=[current, *selected])
+            return
+        current = self._selected_session
+        matches = self.matches_for_selection()
+        if not matches:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Review nearby recordings")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label("Link one matching recording or keep it separate. Both originals stay available."))
+        choices = QComboBox()
+        for m in matches:
+            prefix = "Activity" if m["existing_activity"] else "Recording"
+            detail = (f" · {m['overlap_pct']:g}% overlap · Start {m['start_offset_s']:+d} s"
+                      if "overlap_pct" in m else "")
+            choices.addItem(f"{prefix} #{m['id']} · {m['name']}{detail}", m)
+        layout.addWidget(choices)
+        actions = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        link = actions.addButton("Link recordings", QDialogButtonBox.ButtonRole.AcceptRole)
+        separate = actions.addButton("Keep separate", QDialogButtonBox.ButtonRole.ActionRole)
+        separate.clicked.connect(lambda: dialog.done(2))
+        link.clicked.connect(dialog.accept)
+        actions.rejected.connect(dialog.reject)
+        layout.addWidget(actions)
+        accepted = dialog.exec()
+        match = choices.currentData()
+        dialog.deleteLater()
+        if not accepted or current != self._selected_session or not match:
+            return
+        members = [current, match["id"]]
+        if match["existing_activity"]:
+            members.reverse()
+        self.submit("device_change", action="separate" if accepted == 2 else "group", members=members)
 
     def render_sessions(self, payload):
         rows = [list(row) for row in payload.get("rows", [])]
@@ -793,6 +919,21 @@ class Window(QMainWindow):
             for row in rows:
                 row[4] = labels[self._recorder_keys[str(row[0])]]
         self._recordings = rows
+        self._suggestions = payload.get("suggestions", {})
+        if "suggestions" not in payload:
+            # Readers without review metadata can still match the visible page.
+            self._suggestions = {str(r[0]): [dict(id=m[0], name=m[4] or m[3],
+                dismissed=False, existing_activity=False)
+                for m in candidates(rows, r[0], self._recorder_keys)] for r in rows}
+        potential = {tuple(sorted((int(sid), other["id"]))) for sid, entries in self._suggestions.items()
+                     for other in entries if not other["dismissed"]}
+        recorded = payload.get("total", len(rows))
+        activities = payload.get("activity_total", recorded)
+        entries = "entry" if activities == 1 else "entries"
+        matches = "match" if len(potential) == 1 else "matches"
+        self.history_count.setText(f"{recorded} recording{'s' if recorded != 1 else ''} · "
+                                   f"{activities} {entries} after grouping · "
+                                   f"{len(potential)} possible {matches} on this page")
         current = self._selected_session
         if current not in {entry[0] for entry in rows}:
             current = self._selected_session = None
@@ -803,6 +944,8 @@ class Window(QMainWindow):
         for row, entry in enumerate(rows):
             group = next((g for g in self._groups if isinstance(g, list) and entry[0] in g), None)
             prefix = f"Activity #{group[0]} · " if group else ""
+            if any(not m["dismissed"] for m in self._suggestions.get(str(entry[0]), [])):
+                prefix = "Review · "
             values = (prefix + (entry[2] or entry[1].capitalize()), entry[4] or entry[3], stamp(entry[5]),
                       "{:g}".format(round(entry[7] or 0, 1)))
             for column, value in enumerate(values):
@@ -817,6 +960,7 @@ class Window(QMainWindow):
         if rows and current is None:
             self.history.selectRow(0)
         elif not rows:
+            self.route_button.hide()
             self.history_detail.setText("No saved sessions yet. Start a recording or import health data.")
             self.session_chart.set_points([])
 
@@ -991,10 +1135,21 @@ class Window(QMainWindow):
     @Slot(str, object)
     def on_result(self, name, payload):
         self.pending.discard(name)
+        if name in ("daily", "quality"):
+            if self._report_request == (name, payload["selection"]):
+                if payload.get("problem"):
+                    self.report.reset(payload["problem"])
+                elif name == "daily":
+                    self.report.daily(payload["data"])
+                else:
+                    self.report.quality(payload["data"])
+            return
         if name not in {"sources", "series", "sessions", "session", "ask_status", "ask_config"}:
             self.notice.setText("Ready · " + name.replace("_", " ") + " completed")
         if name == "device_change" and payload.get("action") == "alias":
             self.controller.submit("sources", metric=self.metric_combo.currentData())
+        if name == "route" and payload["session_id"] == self._selected_session:
+            self.show_route(payload["points"])
         if name == "sources" and payload["metric"] == self.metric_combo.currentData():
             self.populate_views(payload)
         elif name == "series" and payload.get("selection") == self.series_selection():
@@ -1030,6 +1185,7 @@ class Window(QMainWindow):
             self.render_sessions(payload)
         elif name == "session" and payload["session"]["id"] == self._selected_session:
             session = payload["session"]
+            self.route_button.setVisible(bool(payload.get("fit")))
             scope = "Recording" if payload.get("scope") == "recording" else "Source window"
             self.history_detail.setText(scope + " · {} · {} · {} → {} · {:g} min\n{}".format(
                 session["label"] or session["kind"], session["source"], stamp(session["start"]),
@@ -1090,6 +1246,8 @@ class Window(QMainWindow):
             self.history_detail.setText(message)
             self.session_chart.set_points([])
             self.export_button.setEnabled(False)
+        if name in ("quality", "daily"):
+            self.report.reset(message)
         if name == "series":
             self.save_view.setEnabled(False)
             self.trend.set_points([], empty="Could not load readings")

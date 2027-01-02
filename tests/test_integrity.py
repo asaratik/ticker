@@ -542,7 +542,7 @@ def test_the_upgrade_marks_existing_days_for_one_rebuild(tmp_path):
                  (source_id, HR, "2026-03-01T12:00:00.000+00:00",
                   "2026-03-01T12:00:00.000+00:00"))
     conn.close()
-    assert migrate.migrate(path) == [4, 5]
+    assert migrate.migrate(path) == [4, 5, 6]
     conn = sqlite3.connect(str(path))
     try:
         assert conn.execute("SELECT utc_day FROM rollup_dirty").fetchall() == [("2026-03-01",)]

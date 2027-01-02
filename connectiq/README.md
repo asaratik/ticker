@@ -1,34 +1,16 @@
 # Ticker Bridge (Connect IQ watch app)
 
-Pushes the watch's heart rate to Ticker over HTTP, so the machine running
-Ticker needs no Bluetooth or ANT+ hardware of its own. Pair it with
-`HRM_SOURCE=http` on the PC side.
+Ticker Bridge sends heart rate from a Garmin watch to Ticker over HTTP.
+Choose **Watch / HTTP** or **Strap + watch** on the desktop. For a headless
+service use `HRM_SOURCE=http` or `HRM_SOURCE=both`. Each push goes through
+the phone or the watch network to the displayed endpoint. Use a trusted
+private network because HTTP sends readings and the pairing token in plain text.
 
-**Untested on real hardware.** It's written against the documented Connect
-IQ APIs but has never been compiled or run here — there's no Garmin SDK or
-watch on the machine it was written on. Expect to fix something the first
-time you build it, and see "If it doesn't work" below for the parts most
-likely to need it.
-
-## How the pieces fit
-
-```
-Watch (Ticker Bridge)
-  │  Communications.makeWebRequest, over the phone's connection or the
-  │  watch's own Wi-Fi
-  ▼
-GET http://<pc-ip>:8476/hr?hr=142&device=Forerunner%20965
-  │
-  ▼
-Ticker (HRM_SOURCE=http)  →  live bpm + SQLite session log
-```
-
-The watch still uses Bluetooth to talk to *its phone* — that's how a watch
-works. The point is that nothing pairs with, plugs into, or is scanned for
-by the PC: it just listens on a port.
-
-Plain HTTP is deliberate. Connect IQ requires HTTPS for the public internet
-but permits plain HTTP to LAN addresses, which is exactly what this is.
+**Validation pending.** The manifest includes the Forerunner 970 (`fr970`).
+Compilation, sideloading and network behavior on a real watch still need
+the [watch checks](../docs/validation.md#watch-and-strap). Test whether
+the watch can record its native activity at the same time as the bridge.
+You can always record the strap on Ticker and import the watch FIT separately.
 
 ## Building and sideloading
 

@@ -5,6 +5,7 @@ from datetime import datetime, time, timedelta, timezone
 from itertools import groupby
 from math import sqrt
 
+from ticker.insights import Coverage
 from ticker.model import iso_utc, parse_iso
 
 STEP_LIMIT = 100_000
@@ -50,7 +51,8 @@ def _key(value):
 
 class Trace:
     """Keep the endpoints and a bounded plot while counting every observation."""
-    def __init__(self, limit):
+    def __init__(self, limit, on_point=None):
+        self.on_point = on_point
         self.limit = limit
         self.points = []
         self.counts = Counter()
@@ -60,6 +62,8 @@ class Trace:
         self.low = self.high = self.last = None
 
     def add(self, row):
+        if self.on_point:
+            self.on_point(row)
         self.last = row
         value = row[1]
         self.total += value
@@ -167,13 +171,17 @@ def _steps(rows, zone, end, keys, counts, result, trace, other, agreement):
                   alignment="whole non-overlapping intervals")
 
 
-def _heart(rows, keys, counts, trace, other, result, agreement):
+def _heart(rows, keys, counts, trace, other, result, agreement, coverage):
     compare = result["mode"] == "compare"
     history = {}
     lags = {i: Agreement() for i in range(-5, 6) if i} if compare else {}
     for stamp, group in groupby(rows, key=lambda r: r[0][:19]):
         values = {}
+        if compare or coverage:
+            t = int(parse_iso(stamp + "Z").timestamp())
         for ts, value, _, key in group:
+            if coverage:
+                coverage[key].add(t)
             counts[key] += 1
             values[key] = [ts, value, key]
         if not compare:
@@ -186,7 +194,6 @@ def _heart(rows, keys, counts, trace, other, result, agreement):
             other.add(values[second])
         if len(values) == 2:
             agreement.add(values[first][1], values[second][1])
-        t = int(parse_iso(stamp + "Z").timestamp())
         for lag, stats in lags.items():
             before = history.get(t - abs(lag), {})
             a, b = (before, values) if lag > 0 else (values, before)
@@ -203,7 +210,7 @@ def _heart(rows, keys, counts, trace, other, result, agreement):
 
 
 def view(conn, metric, start, end, zone, mode, primary, secondary, limit,
-         fallbacks=None, context="all"):
+         fallbacks=None, context="all", *, on_point=None, on_other=None, quality=False):
     """Consolidate a consistent SQLite statement before reducing the plot."""
     if mode not in ("device", "unified", "compare") or context not in ("all", "daily", "workout"):
         raise ValueError("Unknown device view or context")
@@ -262,15 +269,18 @@ def view(conn, metric, start, end, zone, mode, primary, secondary, limit,
                       n=counts[primary], selected_counts=dict(counts),
                       sampled=False, truncated=counts[primary] > limit)
         return result
-    trace, other, agreement = Trace(limit), Trace(limit), Agreement()
+    trace, other, agreement = Trace(limit, on_point), Trace(limit, on_other), Agreement()
+    coverage = {k: Coverage() for k in keys} if quality and metric == HR else {}
     if mode == "device":
         for ts, value, _, key in rows:
             counts[key] += 1
+            if coverage:
+                coverage[key].add(int(parse_iso(ts).timestamp()))
             trace.add([ts, value, key])
     else:
         result["alignment"] = "UTC second" if metric == HR else "local start day"
         if metric == HR:
-            _heart(rows, keys, counts, trace, other, result, agreement)
+            _heart(rows, keys, counts, trace, other, result, agreement, coverage)
         else:
             _steps(rows, zone, end, keys, counts, result, trace, other, agreement)
         if mode == "compare":
@@ -280,23 +290,95 @@ def view(conn, metric, start, end, zone, mode, primary, secondary, limit,
                           unmatched=[trace.n-agreement.n, other.n-agreement.n])
         else:
             result["fallback_count"] = trace.n - trace.counts[primary]
-    result.update(rows=trace.rows(), n=trace.n, selected_counts=dict(trace.counts),
+    if coverage:
+        result["coverage"] = {k: v.report() for k, v in coverage.items()}
+    selected = {k: trace.counts[k] + other.counts[k] for k in keys}
+    result.update(rows=trace.rows(), n=trace.n, selected_counts=selected,
                   sampled=trace.n > limit, minimum=trace.low, maximum=trace.high,
                   mean=round(trace.total/trace.n, 2) if trace.n else None)
     return result
 
 
+def overlap_seconds(start, end, other_start, other_end):
+    """Overlap and the longest recording duration, in seconds."""
+    overlap = (min(end, other_end) - max(start, other_start)).total_seconds()
+    longest = max((end-start).total_seconds(), (other_end-other_start).total_seconds())
+    return overlap, longest
+
+
+def matches(start, end, other_start, other_end):
+    overlap, longest = overlap_seconds(start, end, other_start, other_end)
+    offset = max(abs((start-other_start).total_seconds()), abs((end-other_end).total_seconds()))
+    return overlap > 0 and offset <= 120 and overlap >= .9 * longest
+
+
+def link_conflicts(conn, leader, incoming):
+    """Enforce a decision made about any member, even after the leader changes."""
+    return conn.execute("""
+        SELECT MAX(s.source_id=i.source_id AND s.device_id IS i.device_id), COUNT(x.first_id)
+        FROM activity_members m
+        JOIN sessions s ON s.id=m.session_id
+        JOIN sessions i ON i.id=?
+        LEFT JOIN separate_recordings x ON x.first_id=min(i.id,s.id) AND x.second_id=max(i.id,s.id)
+        WHERE m.leader_id=?
+    """, (incoming, leader)).fetchone()
+
+
 def candidates(rows, selected, recorder_keys=None):
-    """Suggest only closed exercise recordings on distinct routes. Never auto-merge."""
+    """Offline helper for clients with a visible page of recordings."""
     target = next((row for row in rows if row[0] == selected), None)
     if not target or target[1] not in ("manual", "workout") or not target[6]:
         return []
+
     def route(row):
         return (recorder_keys or {}).get(str(row[0]), row[3:5])
 
     return [row for row in rows
             if row[1] in ("manual", "workout") and row[6] and route(row) != route(target)
-            and abs((parse_iso(row[5]) - parse_iso(target[5])).total_seconds()) <= 30
-            and abs((parse_iso(row[6]) - parse_iso(target[6])).total_seconds()) <= 30
-            and parse_iso(row[5]) < parse_iso(target[6])
-            and parse_iso(target[5]) < parse_iso(row[6])]
+            and matches(parse_iso(row[5]), parse_iso(row[6]), parse_iso(target[5]), parse_iso(target[6]))]
+
+
+def suggestions(conn, rows, keys):
+    """Match against the full database, even when the other session is off-page."""
+    result = {}
+    for sid, kind, _, _, _, start, end, *_ in rows:
+        if kind not in ("manual", "workout") or not end:
+            continue
+        begin, finish = parse_iso(start), parse_iso(end)
+        near = timedelta(seconds=120)
+        found = []
+        # A new recording can join an existing activity via its leader.
+        for other, source, device, name, route, a, b, separate, leader in conn.execute("""
+            SELECT s.id,s.source_id,s.device_id,COALESCE(a.physical_name,d.name,d.model),src.display_name,
+                   s.start_ts,s.end_ts,x.first_id,m.leader_id
+            FROM sessions s JOIN sources src ON src.id=s.source_id
+            LEFT JOIN devices d ON d.id=s.device_id
+            LEFT JOIN recorder_aliases a ON a.device_id=d.id
+            LEFT JOIN separate_recordings x ON x.first_id=min(?,s.id) AND x.second_id=max(?,s.id)
+            LEFT JOIN activity_members m ON m.session_id=s.id
+            WHERE s.kind IN ('manual','workout') AND s.end_ts IS NOT NULL
+              AND s.start_ts BETWEEN ? AND ? AND s.id!=?
+              AND (m.leader_id IS NULL OR m.leader_id=s.id)
+              AND NOT EXISTS(SELECT 1 FROM activity_members WHERE session_id=?)
+            ORDER BY s.start_ts,s.id LIMIT 100""",
+            (sid, sid, iso_utc(begin-near), iso_utc(begin+near), sid, sid)):
+            other_key = f"{source}:{device or 0}"
+            if other_key == keys[str(sid)]:
+                continue
+            left, right = parse_iso(a), parse_iso(b)
+            if not matches(begin, finish, left, right):
+                continue
+            dismissed = separate is not None
+            if leader is not None:
+                duplicate, conflicts = link_conflicts(conn, leader, sid)
+                if duplicate:
+                    continue
+                dismissed = bool(conflicts)
+            overlap, duration = overlap_seconds(begin, finish, left, right)
+            found.append(dict(id=other, recorder=other_key, name=name or route, start=a,
+                              overlap_pct=round(100*overlap/duration, 1),
+                              start_offset_s=round((left-begin).total_seconds()),
+                              dismissed=dismissed, existing_activity=leader is not None))
+        if found:
+            result[str(sid)] = found
+    return result

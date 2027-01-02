@@ -1,8 +1,8 @@
 # Ticker device lab
 
 Run `ticker --demo` or choose **File → Explore sample workout** to open
-the offline demo. A virtual strap also generates a new reading each second
-on Live recording. Try pause, resume and lap, then stop to inspect History.
+the offline demo. On **Live recording**, choose **Virtual strap + watch**.
+Try pause, resume and lap, then stop to inspect both recordings in History.
 Closing the demo removes its temporary directory. Exported files remain
 where you saved them. This mode starts no API server or cloud connections.
 
@@ -18,8 +18,10 @@ The first command runs a five-minute workout without waiting five minutes.
 A virtual strap sends status and sample messages through LiveMonitor and
 SessionLogger. A watch fixture passes twice through the FIT importer. A mock
 day response passes through the Garmin heart-rate parser and normalizer.
-The file is an internal parser fixture with placeholder CRC bytes. The
-simulator does not emulate a BLE radio or test the Garmin account API.
+The generated `virtual.fit` includes a checksum, a synthetic GPS track and
+870 metres of distance for a five-minute run. In History, select the FIT
+recording and choose **Preview GPS route**. Use this file if prompted.
+The simulator exercises the data path without a physical radio or vendor account.
 
 The replay saves a recorder order and groups the two sessions. It then reopens
 the file and checks the result with the same tool used by MCP. The desktop
@@ -33,6 +35,20 @@ recordings linked to one activity. Raw export contains only attached samples.
 | Mock Connect | 300 samples with unknown recorder |
 | Unified | 300 seconds with 10 watch fallbacks |
 | Compare strap to FIT | 290 paired seconds, 10 unmatched watch seconds, estimated lag +2 s |
+
+## Record two virtual devices together
+
+    python -m ticker.simulator --dual ticker-pair
+    python -m ticker.app.main --db ticker-pair/demo.sqlite3 --port 0
+
+This run starts two queues through the live recording coordinator. Each has
+a separate session logger. The strap contributes heart rate and RR intervals.
+The watch contributes heart rate. Both get a lap marker at 75 seconds.
+The default five-minute run checks two recordings, one activity, 290 strap
+samples and ten seconds filled by the watch. The watch keeps recording when
+the strap drops out. No Bluetooth or HTTP listener is needed for the replay.
+Opening a database in the regular app starts its normal services. Leave
+`HRM_SOURCE` unset for the lab.
 
 ## Configure your own views
 
@@ -54,14 +70,20 @@ watch. Custom clients can send the optional `device_id` in either a GET
 query or a JSON POST to `/hr`. Without this field Ticker uses the sender IP,
 so watches behind one phone or gateway can be indistinguishable. A name like
 “Garmin watch” is only a display label. Recorder IDs are caller-supplied
-and cannot verify hardware identity. A live recording accepts readings from
-one recorder at a time. Stop and save before switching to the other watch.
+and cannot verify hardware identity. A paired recording can use one Bluetooth
+source and one HTTP source together. Each accepts one recorder at a time.
+Stop and save before switching to another watch.
 
 History suggests completed workouts and manual sessions from distinct routes
-when both endpoints differ by at most 30 seconds and the sessions overlap.
-Grouping requires explicit selection. Ungrouping leaves original data intact.
-The first selected session identifies the group. A group changes activity
-counts, not the original recordings, durations or exports.
+when the starts and ends differ by at most two minutes and the overlap
+covers at least 90% of the longer duration. **Review possible matches**
+lets you link the recordings or **Keep separate**. **Show dismissed matches**
+restores suggestions. If a recording joins an activity, prior dismissals still
+apply to the whole activity. You can attach an import from a different
+recorder route to an existing activity.
+Use **Ungroup recordings** to undo the link. All raw recordings remain
+available for inspection and export. Starting both live inputs together
+explicitly links that pair.
 
 Live recording keeps showing HR during a pause, but excludes paused readings
 and paused time from the live counters. Lap, pause and resume markers persist.
@@ -88,6 +110,24 @@ create other gaps, biases, delays and per-interval step totals.
                  VirtualDevice("A", gaps=((20, 40),)),
                  VirtualDevice("B", bias=-3, lag=2, gaps=((30, 50),)),
              ])
+
+## Daily insights and data quality
+
+**Daily insights** covers 30 local calendar days. The demo contains 28
+resting-heart-rate days and 29 step days. One missing night stays missing.
+A measured day with zero steps contributes zero. The baseline compares the
+most recent completed day with data to the median of at least seven observed
+days in the preceding 28 calendar days within the requested range. Today's
+partial values appear in the table only. The difference describes the data
+and has no clinical interpretation.
+
+**Data quality** counts every original sample in the trend window. For HR it
+shows extra samples in the same second, empty seconds between first and last
+readings, and the longest gap. Time off and a slower sampling cadence also
+create empty seconds. Unified shows the fallback count and, for distinct
+recorders, agreement for the first two inputs. Step views show excluded
+overlaps and boundary intervals. Review the source settings before treating
+a gap as a dropout.
 
 ## Query contract
 
@@ -123,16 +163,24 @@ Ordinary source queries retain their existing scope. Example arguments follow.
   separately. When groups exist it also returns activity_total and activity_ids.
   get_session returns linked recording IDs and events for
   attached recordings. Legacy untagged sessions can use a source window.
-- Schema 5 adds recorder provenance, aliases, preferences, groups and events.
-  Existing databases get the standard versioned backup before upgrade. A v4
-  app cannot open an upgraded file. Keep the backup if testing on a copy.
-  Legacy FIT rows without recorder metadata can gain it by reimporting the file.
+- `get_daily_summary` uses saved device selections by default. Use
+  `view="sources"` or an explicit `source_id` to bypass them. A scoped
+  context or `view="preferred"` requires a saved selection. Compare returns
+  two series. Unified selects the readings before building daily values.
+- For device views, `get_timeseries` with `quality=true` includes HR coverage.
+  Use `list_sessions` with `review=true` for suggestions and dismissal status.
+  The desktop owns all changes to preferences and activity links.
+- Schema 6 adds review decisions and `distance_m` to the recorder features
+  in schema 5. Keep the versioned backup for use with an older app. Reimport
+  an older FIT file to populate available recorder metadata or distance.
 
 ## Validation
 
-    python -m pytest tests/test_recorder_pipeline.py tests/test_device_lab.py tests/test_app_live.py tests/test_desktop.py
+    python -m pytest tests/test_workout_insights.py tests/test_recorder_pipeline.py tests/test_device_lab.py tests/test_app_live.py tests/test_desktop.py
     python -m ticker.db.schema_snapshot --check
 
 The pipeline test checks backup and restore, the actual loopback MCP endpoint
 and the desktop reader against the same saved query. All tests use synthetic
 measurements and temporary databases.
+
+See the [validation checklist](validation.md) for the field trials and result log.
