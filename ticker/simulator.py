@@ -189,6 +189,11 @@ def replay(directory, *, start=None, seconds=300):
             sessions = reader.sessions()["rows"]
             if len(sessions) != 2:
                 raise RuntimeError("Expected one live session and one FIT session")
+            workout = next(row[0] for row in sessions if row[1] == "workout")
+            distances = [m for m in reader.session(workout)["metrics"] if m["metric"] == "distance_m"]
+            if (len(distances) != 1 or distances[0]["n"] != 1 or
+                    distances[0]["total"] != round(seconds * 2.9, 2)):
+                raise RuntimeError("FIT workout distance missing or duplicated")
             with reader.db.session() as conn:
                 sources = dict(conn.execute("SELECT kind,source_id FROM sessions"))
             spec = dict(metric="heart_rate_bpm", view="unified", context="all",

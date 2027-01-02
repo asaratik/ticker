@@ -760,24 +760,29 @@ class Tools:
                    context=context, series=[])
         # A comparison has two independent series. A unified rule chooses each
         # sample once and only then aggregates the chosen points into local days.
+        first, second = DailyValues(self.zone), DailyValues(self.zone)
+        end = parse_iso(hi)
+        if days[-1] == self._today():
+            end = min(end, self.now())
+        try:
+            result = devices.view(conn, name, parse_iso(lo), end, self.zone,
+                                  spec["view"], spec.get("primary"), spec.get("secondary"),
+                                  10, spec.get("fallbacks"), context,
+                                  on_point=first.add, on_other=second.add)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
         compare = spec["view"] == "compare"
-        rules = ([dict(view="device", primary=key) for key in (spec["primary"], spec["secondary"])]
-                 if compare else [spec])
-        for rule in rules:
-            buckets = DailyValues(self.zone)
-            try:
-                result = devices.view(conn, name, parse_iso(lo), parse_iso(hi), self.zone,
-                                      rule["view"], rule.get("primary"), rule.get("secondary"),
-                                      10, rule.get("fallbacks"), context, on_point=buckets.add)
-            except ValueError as exc:
-                raise ToolError(str(exc)) from exc
-            label = ("Unified" if rule["view"] == "unified"
-                     else result["streams"][rule["primary"]])
+        streams = [(spec["primary"], first)]
+        if compare:
+            streams.append((spec["secondary"], second))
+        for key, buckets in streams:
+            label = "Unified" if spec["view"] == "unified" else result["streams"][key]
             series = self._shape_days(buckets.values(), group, total, None, label, len(days))
             for field in ("streams", "selected_counts", "fallback_count", "excluded_overlaps",
                           "excluded_boundary_intervals", "shared_recorder"):
                 if field in result:
-                    series[field] = result[field]
+                    series[field] = {key: result[field][key]} if compare and field in (
+                        "streams", "selected_counts") else result[field]
             out["series"].append(series)
         return out
 

@@ -210,7 +210,7 @@ def _heart(rows, keys, counts, trace, other, result, agreement, coverage):
 
 
 def view(conn, metric, start, end, zone, mode, primary, secondary, limit,
-         fallbacks=None, context="all", *, on_point=None, quality=False):
+         fallbacks=None, context="all", *, on_point=None, on_other=None, quality=False):
     """Consolidate a consistent SQLite statement before reducing the plot."""
     if mode not in ("device", "unified", "compare") or context not in ("all", "daily", "workout"):
         raise ValueError("Unknown device view or context")
@@ -269,7 +269,7 @@ def view(conn, metric, start, end, zone, mode, primary, secondary, limit,
                       n=counts[primary], selected_counts=dict(counts),
                       sampled=False, truncated=counts[primary] > limit)
         return result
-    trace, other, agreement = Trace(limit, on_point), Trace(limit), Agreement()
+    trace, other, agreement = Trace(limit, on_point), Trace(limit, on_other), Agreement()
     coverage = {k: Coverage() for k in keys} if quality and metric == HR else {}
     if mode == "device":
         for ts, value, _, key in rows:
@@ -292,7 +292,8 @@ def view(conn, metric, start, end, zone, mode, primary, secondary, limit,
             result["fallback_count"] = trace.n - trace.counts[primary]
     if coverage:
         result["coverage"] = {k: v.report() for k, v in coverage.items()}
-    result.update(rows=trace.rows(), n=trace.n, selected_counts=dict(trace.counts),
+    selected = {k: trace.counts[k] + other.counts[k] for k in keys}
+    result.update(rows=trace.rows(), n=trace.n, selected_counts=selected,
                   sampled=trace.n > limit, minimum=trace.low, maximum=trace.high,
                   mean=round(trace.total/trace.n, 2) if trace.n else None)
     return result

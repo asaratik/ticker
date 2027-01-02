@@ -56,6 +56,7 @@ STAGES = {1: "awake", 2: "light", 3: "deep", 4: "rem"}
 
 # FIT field numbers (fit-csharp-sdk, Profile/Mesgs).
 _SESSION_START, _SESSION_SPORT, _SESSION_ELAPSED = 2, 5, 7     # elapsed: ms
+_SESSION_DISTANCE = 9                                         # metres, scale 100
 _RECORD_HEART_RATE = 3
 _HRV_TIME = 0                                                  # s, scale 1000
 _MONITORING_TIMESTAMP_16, _MONITORING_HEART_RATE = 26, 27
@@ -293,13 +294,23 @@ class GarminFiles:
         beats = 0
         monitored = 0
         levels: List[Tuple[int, int]] = []
+        workouts = iter(sessions)
 
         for message in messages:
             stamp = message.fields.get(fit.TIMESTAMP)
             if isinstance(stamp, int):
                 last_full = stamp
 
-            if message.num == fit.RECORD:
+            if message.num == fit.SESSION and isinstance(message.fields.get(_SESSION_START), int):
+                # Match the same sessions as _sessions, including separate legs
+                # of a multisport file. A missing distance differs from zero.
+                record, started, ended = next(workouts)
+                distance = message.fields.get(_SESSION_DISTANCE)
+                if isinstance(distance, int) and distance >= 0:
+                    yield Observation("distance_m", started, distance / 100, ended,
+                                      external_id=record.key, session_key=record.key)
+
+            elif message.num == fit.RECORD:
                 hr = message.fields.get(_RECORD_HEART_RATE)
                 if isinstance(hr, int) and hr > 0 and isinstance(stamp, int):
                     ts = fit.fit_time(stamp)

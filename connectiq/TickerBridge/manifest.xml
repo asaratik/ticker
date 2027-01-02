@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <!--
-  The product list below is a starting point, not a complete one -- there
+  The product list below covers a subset of Garmin watches. There
   are hundreds of Garmin devices and each needs to be listed explicitly.
   Add yours with the Connect IQ VS Code extension ("Monkey C: Edit
   Products"), which knows the exact ids, rather than guessing at the string.

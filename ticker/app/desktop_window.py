@@ -667,7 +667,12 @@ class Window(QMainWindow):
 
     def context_changed(self, *_):
         if self.report_tabs.currentIndex() == 1:
-            self.request_series()
+            # Keep the hidden trend controls in sync with the chosen context.
+            if self._loaded_metric:
+                self._loaded_metric = None
+                self.populate_views(self._view_payload)
+            else:
+                self.request_series()
             return
         if self._loaded_metric and self.mode.currentData() != "source":
             saved = self._preferences.get(self.preference_key())
@@ -924,8 +929,11 @@ class Window(QMainWindow):
                      for other in entries if not other["dismissed"]}
         recorded = payload.get("total", len(rows))
         activities = payload.get("activity_total", recorded)
-        self.history_count.setText(f"{recorded} recordings · {activities} activities and other sessions"
-                                   f" · {len(potential)} possible matches on this page")
+        entries = "entry" if activities == 1 else "entries"
+        matches = "match" if len(potential) == 1 else "matches"
+        self.history_count.setText(f"{recorded} recording{'s' if recorded != 1 else ''} · "
+                                   f"{activities} {entries} after grouping · "
+                                   f"{len(potential)} possible {matches} on this page")
         current = self._selected_session
         if current not in {entry[0] for entry in rows}:
             current = self._selected_session = None

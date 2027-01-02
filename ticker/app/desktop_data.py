@@ -85,10 +85,10 @@ class Reader:
                 "JOIN metrics m ON m.id = o.metric_id "
                 "WHERE m.name = ? ORDER BY s.id", (metric,))]
 
-    def series(self, metric, source_id, days=1, **view):
+    def series(self, metric, source_id, days=1, *, end=None, **view):
         if source_id is None and not view:
             return {"rows": [], "unit": "", "source": "Choose a source"}
-        end = self.tools.now()
+        end = end or self.tools.now()
         start = end.astimezone(self.tools.zone).replace(
             hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
         return self.tools.call("get_timeseries", {
@@ -114,21 +114,22 @@ class Reader:
 
     def quality(self, metric, source_id, days, **view):
         """Evaluate the visible window on original samples, never on chart pixels."""
+        end = self.tools.now()
         if view:
-            answer = self.series(metric, None, days, quality=True, **view)
+            answer = self.series(metric, None, days, end=end, quality=True, **view)
             if (view["view"] == "unified" and metric == "heart_rate_bpm"
                     and not answer.get("shared_recorder")):
-                paired = self.series(metric, None, days, view="compare", context=view["context"],
+                paired = self.series(metric, None, days, end=end, view="compare", context=view["context"],
                                      primary=view["primary"], secondary=view["secondary"])
                 for field in ("paired", "unmatched", "mean_absolute_difference", "estimated_lag_s"):
                     answer[field] = paired.get(field)
             return answer
         entries = self.tools.call("get_timeseries", dict(metric=metric, view="devices"))["devices"]
         choices = [d for d in entries if d["source_id"] == source_id]
-        result = dict(metric=metric, counts={}, streams={}, coverage={}, truncated=len(choices) > 8)
+        result = dict(metric=metric, counts={}, selected_counts={}, streams={}, coverage={}, truncated=len(choices) > 8)
         for item in choices[:8]:
-            detail = self.series(metric, None, days, quality=True, view="device", primary=item["key"])
-            for key in ("counts", "streams", "coverage"):
+            detail = self.series(metric, None, days, end=end, quality=True, view="device", primary=item["key"])
+            for key in ("counts", "selected_counts", "streams", "coverage"):
                 result[key].update(detail.get(key, {}))
         return result
 
