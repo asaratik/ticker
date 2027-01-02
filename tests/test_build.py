@@ -14,14 +14,41 @@ builds shipped without them and could not create their schema on first run.
 
 import hashlib
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 import build
 
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = ROOT / "packaging" / "ticker.spec"
+
+
+def test_build_pins_satisfy_the_declared_dependencies():
+    """Check every direct requirement, including Windows-only ones on Linux."""
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    pins = {}
+    for line in build.LOCK.read_text(encoding="utf-8").splitlines():
+        if line and line[0].isalnum():
+            pin = Requirement(line.rstrip(" \\"))
+            pins.setdefault(canonicalize_name(pin.name), []).append(pin)
+
+    for filename, declared in (
+        ("requirements.txt", project["dependencies"]),
+        ("requirements-dev.txt", project["optional-dependencies"]["dev"]),
+    ):
+        lines = (ROOT / filename).read_text(encoding="utf-8").splitlines()
+        requirements = {Requirement(s) for s in lines if s and not s.startswith(("#", "-r "))}
+        assert requirements == {Requirement(s) for s in declared}
+        for req in requirements:
+            candidates = pins.get(canonicalize_name(req.name), [])
+            assert candidates, f"{req.name} is missing from the build lock"
+            for pin in candidates:
+                spec, = pin.specifier
+                assert spec.operator == "==" and spec.version in req.specifier, f"{pin} violates {req}"
 
 
 @pytest.mark.parametrize("code", [0, 1, None])
