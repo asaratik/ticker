@@ -27,15 +27,16 @@ For isolated experimentation, use `--db PATH_TO_NEW_DIRECTORY/preview.sqlite3`
 and `--port 0`. Settings are stored beside the database, so use a new directory,
 not just a new filename, to avoid sharing production settings.
 
-## First working slice
+## Daily use
 
-- Overview: latest measurements show actual values, dates, and sources. Trends
-  explicitly select a source; missing data stays empty rather than becoming zero.
-- Live recording: choose Bluetooth/watch HTTP, scan or enter a Bluetooth address,
-  start a named recording, see live readings, and stop/save. Recording continues
-  while navigating between screens.
-- History: inspect the newest 50 sessions and their heart-rate traces; export a
-  bounded CSV trace. Long sessions are bucketed to 300 points, not exported raw.
+- **Overview** shows trends by source or recorder, saved priority and comparison
+  views, [daily insights and data quality](device-lab.md#daily-insights-and-data-quality).
+- **Live recording** records a Bluetooth sensor, an HTTP watch or both together.
+  You can pause, resume, mark laps and navigate while recording.
+- **History** lists the latest 50 sessions. Review overlapping recordings,
+  group or separate them, preview a local FIT route and export a heart-rate
+  trace. The default trace has up to 300 points. Raw export uses readings
+  attached to the selected recording.
 - Connections: existing Oura, Fitbit, and Garmin sign-in flows, sync, disconnect,
   import file selection, and job status. Fitbit still requires the configured
   `TICKER_FITBIT_CLIENT_ID`. Oura/Fitbit authorization opens the system browser;
@@ -89,16 +90,7 @@ Native tests additionally cover source-separated reads, honest empty states,
 stale-result rejection, saved preferences, safe backup destinations, a real second
 process activating the first instance, and recording into temporary SQLite data.
 
-Still required before release:
-
-- Real Bluetooth and each cloud provider's sign-in, permissions, failure, retry,
-  and reconnection paths on Windows, macOS, and Linux.
-- Native display/keyboard/accessibility checks, system light/dark changes, tray
-  availability and close behavior, high DPI, and small screens on all platforms.
-- Signed installers, notarization, Qt/PySide license notices and distribution
-  obligations. Qt's current macOS wheels require macOS 13+.
-
-This is a desktop foundation, not a mobile app. Start-at-login management,
-in-app restore/support export, richer history filtering, and final visual polish
-remain follow-up work. Restore is still available through the existing CLI with
-Ticker stopped; the optional browser UI retains its support export.
+Use the [validation checklist](validation.md) for the remaining device,
+provider, accessibility and distribution checks. Restore a backup with
+Ticker stopped using the [command line](desktop-guide.md#back-up-and-upgrade).
+The optional browser interface can also export diagnostics.
