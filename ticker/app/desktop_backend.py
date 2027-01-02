@@ -8,6 +8,7 @@ from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
 
 from ticker.app.desktop_data import Reader
 from ticker.device_settings import preferences
+from ticker.mcp.tools import ToolError
 
 
 class Worker(QObject):
@@ -87,7 +88,7 @@ class Worker(QObject):
         rt = self.runtime
         if getattr(rt, "demo", False) is True and name not in {
                 "sources", "series", "sessions", "session", "device_change", "marker",
-                "start", "stop", "export"}:
+                "start", "stop", "export", "daily", "quality", "route", "live_source"}:
             raise ValueError("Unavailable in the offline demo")
         if name == "sources":
             metric = args["metric"]
@@ -97,7 +98,16 @@ class Worker(QObject):
         if name == "series":
             return dict(self.reader.series(**args), selection=dict(args))
         if name == "sessions":
-            return self.reader.sessions()
+            return self.reader.sessions(review=True)
+        if name in ("daily", "quality"):
+            read = self.reader.daily if name == "daily" else self.reader.quality
+            try:
+                return dict(data=read(**args), selection=dict(args))
+            except (ToolError, ValueError) as exc:
+                return dict(problem=str(exc), selection=dict(args))
+        if name == "route":
+            path = Path(rt.db_path).parent / "virtual.fit" if getattr(rt, "demo", False) is True else args["path"]
+            return dict(session_id=args["session_id"], points=self.reader.route(args["session_id"], path))
         if name == "session":
             return self.reader.session(args["session_id"])
         if name == "live_source":

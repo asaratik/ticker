@@ -32,7 +32,7 @@ from urllib.parse import urlparse
 from ticker import config as tconfig
 from ticker.api import server as apiserver
 from ticker.app import assistant as ask
-from ticker.app.live import LiveMonitor
+from ticker.app.live_group import LiveGroup
 from ticker.app.pulls import PullSupervisor
 from ticker.app.settings import Settings
 from ticker.app import support
@@ -132,7 +132,7 @@ class Runtime:
         self._import_cancel = threading.Event()
         self.writer = None
         self.pulls: Optional[PullSupervisor] = None
-        self.live: Optional[LiveMonitor] = None
+        self.live: Optional[LiveGroup] = None
         self.server = None
         self._readonly = None
         self._overview: Optional[Tools] = None
@@ -169,7 +169,7 @@ class Runtime:
 
             live_options = ({"make_source": self._make_source}
                             if self._make_source else {})
-            self.live = LiveMonitor(self.settings, self.writer,
+            self.live = LiveGroup(self.settings, self.writer,
                                     db_path=self.db_path, **live_options)
             self.live.start()
 

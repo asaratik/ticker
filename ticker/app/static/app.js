@@ -124,6 +124,7 @@
     reconnecting: ["warning", "!", "Reconnecting"],
     connected: ["good", "✓", "Connected"],
     stopped: ["none", "–", "Stopped"],
+    partial: ["warning", "!", "Waiting for both recorders"],
     error: ["critical", "×", "Error"],
   };
 
@@ -132,7 +133,7 @@
     for (const button of $("live-source").querySelectorAll("button")) {
       const on = button.dataset.source === data.source;
       button.setAttribute("aria-checked", on ? "true" : "false");
-      button.disabled = data.pinned && !on;
+      button.disabled = (data.pinned || !!data.session) && !on;
     }
 
     const [tone, icon, word] = LIVE_WORDS[data.status] || ["warning", "?", data.status];
@@ -141,6 +142,11 @@
     let text = data.message || word;
     if (data.status === "connected" && data.device) text = "Connected to " + data.device;
     if (data.source === "off") text = "No live device";
+    if (data.channels) {
+      text = Object.values(data.channels).map(c =>
+        (c.device || c.source) + " · " + (c.message || c.status) + " · " +
+        (c.bpm == null ? "—" : c.bpm + " bpm")).join("  /  ");
+    }
     line.append(badge(tone, icon, word), h("span", { text }));
     if (data.error) line.append(h("span", { class: "error-text", text: data.error }));
 
@@ -169,6 +175,7 @@
     const hints = {
       off: "Turn on a strap or watch to see live heart rate. Readings are saved only while a session runs.",
       ble: "Put the strap on (most sleep until they touch skin), or turn on Broadcast Heart Rate on a Garmin watch. Straps allow one or two connections, so close other apps using it.",
+      both: "The main trace and counters follow the strap. Both recorders save independently as one activity.",
       http: "Point the Ticker Bridge app on your watch at the address above.",
     };
     $("live-hint").textContent = data.pinned

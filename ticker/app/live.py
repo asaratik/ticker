@@ -143,6 +143,10 @@ class LiveMonitor:
     def start_session(self, label: Optional[str] = None) -> dict:
         return self._call("start", label=(label or "").strip() or None)
 
+    def begin_pair(self, label):
+        """Return the writer key while still on the source's owner thread."""
+        return self._call("start", label=(label or "").strip() or None, paired=True)
+
     def mark(self, kind: str) -> dict:
         return self._call("mark", kind=kind)
 
@@ -184,7 +188,7 @@ class LiveMonitor:
                                 and self._logger.available),
             }
 
-    def _call(self, op: str, **kwargs) -> dict:
+    def _call(self, op: str, **kwargs) -> Any:
         if self._thread is None or not self._thread.is_alive():
             raise LiveError("the live source isn't running")
         future: Future = Future()
@@ -258,7 +262,7 @@ class LiveMonitor:
         self._source.start()
         return self.snapshot()
 
-    def _op_start(self, label: Optional[str]) -> dict:
+    def _op_start(self, label: Optional[str], paired=False):
         if self._session is not None:
             raise LiveError("a session is already running")
         if self._status != "connected":
@@ -277,7 +281,7 @@ class LiveMonitor:
                              "started_iso": now_iso(), "n": 0, "sum": 0,
                              "min": None, "max": None, "pause_at": None,
                              "paused_s": 0, "laps": 0, "address": self._device_address}
-        return self.snapshot()
+        return (self._logger.source_id, key) if paired else self.snapshot()
 
     def _op_mark(self, kind):
         s = self._session

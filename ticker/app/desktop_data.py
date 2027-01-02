@@ -8,7 +8,7 @@ from ticker.mcp.tools import Tools
 from ticker.model import iso_utc, now_utc, parse_iso
 
 LABELS = {
-    "heart_rate_bpm": "Heart rate", "resting_heart_rate_bpm": "Resting heart rate",
+    "distance_m": "Workout distance", "heart_rate_bpm": "Heart rate", "resting_heart_rate_bpm": "Resting heart rate",
     "hrv_rmssd_ms": "Heart-rate variability", "sleep_duration_s": "Sleep duration",
 }
 
@@ -43,7 +43,7 @@ def chart_points(payload):
 class Reader:
     def __init__(self, path: Path):
         self.db = ReadOnlyDatabase(path)
-        self.tools = Tools(self.db)
+        self.tools = Tools(self.db, now=lambda: now_utc())
 
     def close(self):
         self.db.close()
@@ -88,17 +88,55 @@ class Reader:
     def series(self, metric, source_id, days=1, **view):
         if source_id is None and not view:
             return {"rows": [], "unit": "", "source": "Choose a source"}
-        end = now_utc()
+        end = self.tools.now()
         start = end.astimezone(self.tools.zone).replace(
             hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
         return self.tools.call("get_timeseries", {
             "metric": metric, **(view or {"source_id": source_id}), "start": iso_utc(start),
             "end": iso_utc(end), "max_points": 300})
 
-    def sessions(self):
+    def sessions(self, review=False):
         return self.tools.call("list_sessions", {
-            "start": "1970-01-01T00:00:00Z", "limit": 50})
+            "start": "1970-01-01T00:00:00Z", "limit": 50, "review": review})
 
     def session(self, session_id):
-        return self.tools.call("get_session", {"session_id": session_id,
-                                               "max_points": 300})
+        result = self.tools.call("get_session", {"session_id": session_id, "max_points": 300})
+        with self.db.session() as conn:
+            result["fit"] = bool(conn.execute(
+                "SELECT 1 FROM sessions WHERE id=? AND external_id LIKE 'fit:%'", (session_id,)).fetchone())
+        return result
+
+    def daily(self, metric, context="all"):
+        today = self.tools.now().astimezone(self.tools.zone).date()
+        return self.tools.call("get_daily_summary", {
+            "metrics": [metric], "context": context, "group_by": "day",
+            "start": (today - timedelta(days=29)).isoformat(), "end": today.isoformat()})["results"][0]
+
+    def quality(self, metric, source_id, days, **view):
+        """Evaluate the visible window on original samples, never on chart pixels."""
+        if view:
+            answer = self.series(metric, None, days, quality=True, **view)
+            if (view["view"] == "unified" and metric == "heart_rate_bpm"
+                    and not answer.get("shared_recorder")):
+                paired = self.series(metric, None, days, view="compare", context=view["context"],
+                                     primary=view["primary"], secondary=view["secondary"])
+                for field in ("paired", "unmatched", "mean_absolute_difference", "estimated_lag_s"):
+                    answer[field] = paired.get(field)
+            return answer
+        entries = self.tools.call("get_timeseries", dict(metric=metric, view="devices"))["devices"]
+        choices = [d for d in entries if d["source_id"] == source_id]
+        result = dict(metric=metric, counts={}, streams={}, coverage={}, truncated=len(choices) > 8)
+        for item in choices[:8]:
+            detail = self.series(metric, None, days, quality=True, view="device", primary=item["key"])
+            for key in ("counts", "streams", "coverage"):
+                result[key].update(detail.get(key, {}))
+        return result
+
+    def route(self, session_id, path):
+        from ticker.app.route import preview
+        with self.db.session() as conn:
+            row = conn.execute("SELECT external_id,start_ts,end_ts FROM sessions WHERE id=?",
+                               (session_id,)).fetchone()
+        if not row:
+            raise ValueError("Recording no longer exists")
+        return preview(path, row[0], parse_iso(row[1]), parse_iso(row[2]) if row[2] else None)

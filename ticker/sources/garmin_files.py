@@ -42,7 +42,7 @@ from ticker.sources import fit
 from ticker.sources.base import PermanentError, SourceHealth
 
 CAPABILITIES = frozenset({
-    "heart_rate_bpm", "rr_interval_ms", "sleep_stage", "sleep_duration_s",
+    "heart_rate_bpm", "rr_interval_ms", "distance_m", "sleep_stage", "sleep_duration_s",
     "steps", "active_energy_kcal", "resting_heart_rate_bpm", "stress_level"})
 
 # FIT sport enum -> a session label. Cosmetic: anything else is a Workout.

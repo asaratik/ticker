@@ -21,7 +21,7 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-LIVE_SOURCES = ("off", "ble", "http")
+LIVE_SOURCES = ("off", "ble", "http", "both")
 
 # Off by default. The app runs all day now, and a Bluetooth scan running all
 # day on a laptop that has no strap in range is a battery drain for nothing;

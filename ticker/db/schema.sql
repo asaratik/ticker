@@ -103,6 +103,13 @@ CREATE TABLE "samples_v1" (
 
 CREATE TABLE schema_version (    version     INTEGER NOT NULL,    applied_at  TEXT    NOT NULL);
 
+CREATE TABLE separate_recordings (
+    first_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    second_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    PRIMARY KEY (first_id, second_id),
+    CHECK (first_id < second_id)
+) WITHOUT ROWID;
+
 CREATE TABLE session_events (
     id INTEGER PRIMARY KEY,
     session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -174,6 +181,9 @@ CREATE INDEX idx_recorder_metric_ts ON observations(recorder_id, metric_id, ts)
 CREATE INDEX idx_samples_v1_session ON samples_v1(session_id);
 
 CREATE INDEX idx_session_events ON session_events(session_id,id);
+
+CREATE INDEX idx_session_review ON sessions(start_ts,end_ts)
+    WHERE kind IN ('manual','workout') AND end_ts IS NOT NULL;
 
 CREATE TRIGGER observations_dirty_delete AFTER DELETE ON observations
 BEGIN
